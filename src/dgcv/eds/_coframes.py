@@ -34,6 +34,7 @@ from .._aux._vmf._safeguards import (
     query_dgcv_categories,
     retrieve_passkey,
 )
+from .._aux._vmf.vmf import _parameter_tagged
 from .._aux.printing.printing._string_processing import label_indices
 from ..core.base import dgcv_class
 from . import _bridges
@@ -80,7 +81,7 @@ class structure_equation_system(dict):
 
     def _touch(self):
         owner = self._owner
-        if owner is not None:
+        if owner is not None and "_commute_cache" in owner.__dict__:
             owner._invalidate_caches()
 
     def __setitem__(self, key, value):
@@ -260,6 +261,7 @@ class abstract_coframe(dgcv_class):
         self.dimension = len(forms_tuple)
         self._commute_cache = {}
         self._abstract_frame = None
+        self._origin = None
         self.structure_equations._owner = self
         self.dual_frame_in_coordinates = _validated_slot(frame, self.dimension, "vector_field", "frame")
         self.forms_in_coordinates = _validated_slot(
@@ -282,7 +284,11 @@ class abstract_coframe(dgcv_class):
         self._potential_index = dict(potential_index)
 
     def _check_differential(self, form, name, real=False, constant=False, independent=False):
-        if constant or name in {_potential_name(p) for p in self.parameters}:
+        if (
+            constant
+            or name in {_potential_name(p) for p in self.parameters}
+            or _parameter_tagged(name)
+        ):
             raise ValueError(f"{name} is constant, so {form} cannot be its differential")
         if independent:
             raise ValueError(f"{name} is independent of {form}, so {form} cannot be its differential")
@@ -386,6 +392,12 @@ class abstract_coframe(dgcv_class):
             return int(form) % self.dimension
         if form in self.forms:
             return self.forms.index(form)
+        label = getattr(form, "label", None)
+        if label is not None and any(own.label == label for own in self.forms):
+            raise ValueError(
+                f"{form} is not a basis 1-form of {self}: it is another form with the same label "
+                "(access this coframe's forms with .forms)"
+            )
         raise ValueError(f"{form} is not a basis 1-form of {self}")
 
     def _equation_coefficient(self, i, j, k):
@@ -393,6 +405,51 @@ class abstract_coframe(dgcv_class):
         if not hasattr(eqn, "coefficient"):
             return 0
         return eqn.coefficient(self.forms[i], self.forms[j])
+
+    def _coefficient_rules(self, rules, with_conjugates):
+        slots = {}
+        for key, value in rules.items():
+            i, j, k = (self._form_index(entry) for entry in key)
+            if i == j:
+                continue
+            if i > j:
+                i, j, value = j, i, -value
+            slots[(i, j, k)] = value
+        if with_conjugates:
+            conj = self.conj_rules
+            for (i, j, k), value in list(slots.items()):
+                if conj[k] == k:
+                    continue
+                a, b, sign = conj[i], conj[j], 1
+                if a > b:
+                    a, b, sign = b, a, -1
+                if (a, b, conj[k]) not in slots:
+                    slots[(a, b, conj[k])] = sign * _routed_conjugate(value)
+        return slots
+
+    def _set_equation_coefficient(self, i, j, k, value):
+        target = self.forms[k]
+        pair = (self.forms[i], self.forms[j])
+        eqn = self.structure_equations.get(target)
+        if isinstance(
+            eqn, (abstract_differential_form_atom, abstract_differential_form_monomial)
+        ):
+            eqn = abstract_differential_form([eqn])
+        new_term = abstract_differential_form_monomial(
+            [abstract_differential_form_atom(value, 0), *pair]
+        )
+        terms = []
+        placed = False
+        for term in getattr(eqn, "terms", ()):
+            tail = term.factors_sorted[1:]
+            if len(tail) != 2 or any(form not in tail for form in pair):
+                terms.append(term)
+            elif not placed:
+                terms.append(new_term)
+                placed = True
+        if not placed:
+            terms.append(new_term)
+        self.structure_equations[target] = abstract_differential_form._from_terms(terms)
 
     def coefficient(self, form1, form2, *, of=None):
         if of is None:
@@ -550,15 +607,7 @@ class abstract_coframe(dgcv_class):
         }
 
     def _rebuilt(self, equations):
-        atoms = tuple(
-            abstract_differential_form_atom(
-                1,
-                1,
-                label=form.label,
-                _markers=frozenset(m for m in form._markers if isinstance(m, str)),
-            )
-            for form in self.forms
-        )
+        atoms = tuple(form._fresh() for form in self.forms)
         mapping = dict(zip(self.forms, atoms))
         rebuilt = {}
         for form, eqn in equations.items():
@@ -572,13 +621,18 @@ class abstract_coframe(dgcv_class):
                     term = term * mapping.get(atom, atom)
                 terms.append(term)
             rebuilt[mapping[form]] = abstract_differential_form(terms)
-        coframe = abstract_coframe(atoms, rebuilt, self.min_conj_rules, **self._slots())
+        slots = self._slots()
+        slots["potentials"] = {
+            mapping[form]: value for form, value in slots["potentials"].items()
+        }
+        coframe = abstract_coframe(atoms, rebuilt, self.min_conj_rules, **slots)
         coframe._own()
+        coframe._origin = self
         return coframe
 
     def _own(self, forms=None):
         for form in self.forms if forms is None else forms:
-            form._markers = frozenset(form._markers) | {self}
+            form._gen._owner = self
 
     def _map_structure_equations(self, fn):
         return self._rebuilt(
@@ -691,6 +745,18 @@ class abstract_coframe(dgcv_class):
             raise TypeError(
                 "If specified, `replace_symbols` and `replace_eqns` should be `dict` type"
             )
+        coefficient_rules = {
+            key: value
+            for key, value in replace_symbols.items()
+            if isinstance(key, tuple) and len(key) == 3
+        }
+        if coefficient_rules:
+            replace_symbols = {
+                key: value
+                for key, value in replace_symbols.items()
+                if key not in coefficient_rules
+            }
+            coefficient_rules = self._coefficient_rules(coefficient_rules, with_conjugates)
         if with_conjugates:
             replace_symbols = _conjugate_closure(replace_symbols, "update")
             replace_eqns = self._conjugate_equations(replace_eqns)
@@ -716,6 +782,8 @@ class abstract_coframe(dgcv_class):
         for key, value in replace_eqns.items():
             if key in self.forms:
                 self.structure_equations[key] = value
+        for (i, j, k), value in coefficient_rules.items():
+            self._set_equation_coefficient(i, j, k, value)
         if simplify:
             for key, value in self.structure_equations.items():
                 if value is None:
@@ -725,6 +793,42 @@ class abstract_coframe(dgcv_class):
                 else:
                     self.structure_equations[key] = _routed_simplify(value)
         self._invalidate_caches()
+
+    def apply_to_structure_equations(self, func, **kwargs):
+        for form, eqn in list(self.structure_equations.items()):
+            if eqn is None:
+                eqn = abstract_differential_form([])
+            self.structure_equations[form] = func(eqn, **kwargs)
+
+    def simplify_structure_equations(self, **kwargs):
+        self.apply_to_structure_equations(_routed_simplify, **kwargs)
+
+    def update_structure_equations_from_linear_transform(
+        self, transformations, with_conjugates=True, simplify=True
+    ):
+        transformed = transform_coframe(
+            self,
+            transformations,
+            self.forms,
+            min_conj_rules=None if with_conjugates else self.min_conj_rules,
+            with_conjugates=with_conjugates,
+            _caller="update_structure_equations_from_linear_transform",
+        )
+        rules = dict(transformed.min_conj_rules)
+        self.min_conj_rules = rules
+        self.inverted_conj_rules = {v: k for k, v in rules.items()}
+        self.conj_rules = dict(transformed.conj_rules)
+        self.dual_frame_in_coordinates = transformed.dual_frame_in_coordinates
+        self.forms_in_coordinates = transformed.forms_in_coordinates
+        self.algebra = None
+        self.potentials = dict(transformed.potentials)
+        self._potential_index = dict(transformed._potential_index)
+        _record_potentials(self)
+        self.update_structure_equations(
+            replace_eqns=dict(transformed.structure_equations),
+            simplify=simplify,
+            with_conjugates=False,
+        )
 
 
 # old version compatibility stuff

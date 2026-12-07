@@ -61,6 +61,7 @@ from ._aux._utilities._config import (
     configure_convenient_labels,
     configure_warnings,
 )
+from ._aux._utilities._in_development import garden_exports
 from ._aux._utilities._settings import (
     reset_dgcv_settings,
     set_dgcv_settings,
@@ -70,6 +71,7 @@ from ._aux._utilities._styles import get_dgcv_themes
 from ._aux._vmf.vmf import (
     clear_vmf,
     clearVar,
+    is_parameter,
     listVar,
     variableSummary,
     vmf_lookup,
@@ -198,9 +200,12 @@ from .eds import (
     createZeroForm,
     derivative_atoms,
     extDer,
+    lift_coframe_to_G_structure,
     pde_tools,
+    set_extDer_value,
     simplify_with_PDEs,
     transform_coframe,
+    update_extDer_value,
     zero_form_atom,
     zero_form_class,
     zeroFormAtom,
@@ -325,7 +330,9 @@ __all__ = [
     "im_with_hol_coor",
     "im_with_real_coor",
     "interiorProduct",
+    "is_parameter",
     "killingForm",
+    "lift_coframe_to_G_structure",
     "linear_representation",
     "listVar",
     "makeZeroForm",
@@ -344,6 +351,7 @@ __all__ = [
     "realToSym",
     "reset_dgcv_settings",
     "set_dgcv_settings",
+    "set_extDer_value",
     "show",
     "simplify_dgcv",
     "simplify_with_PDEs",
@@ -360,6 +368,7 @@ __all__ = [
     "tensor_field_class",
     "tensor_product",
     "transform_coframe",
+    "update_extDer_value",
     "variableSummary",
     "vector_field_class",
     "vector_space_endomorphisms",
@@ -382,6 +391,10 @@ __all__ = [
     "scaleDF",
     "scaleVF",
 ]
+
+_garden_exports = garden_exports()
+globals().update(_garden_exports)
+__all__ += sorted(_garden_exports)
 
 
 # -----------------------------------------------------------------------------

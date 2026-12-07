@@ -51,6 +51,7 @@ from .._aux._backends import simplify_dgcv
 from .._aux._backends._calculus import diff
 from .._aux._backends._engine import engine_capability, engine_kind, engine_module
 from .._aux._backends._numeric_router import rational_sample
+from .._aux._backends._parallel import parallel_map, thread_count
 from .._aux._backends._polynomials import PolyBackendError, poly_terms
 from .._aux._backends._symbolic_router import (
     _scalar_is_zero,
@@ -71,16 +72,14 @@ from .._aux._backends._types_and_constants import (
     rational,
     symbol,
 )
-from .._aux._utilities._config import dgcv_warning
+from .._aux._utilities._config import dgcv_warning, get_dgcv_settings_registry
 from .._aux._vmf._safeguards import (
     create_key,
     query_dgcv_categories,
     retrieve_passkey,
 )
-from .._aux._backends._parallel import parallel_map, thread_count
 from .._aux._vmf.vmf import order_coordinates, vmf_lookup
 from ..core.arrays import matrix_dgcv
-from ..eds import zero_form_class
 from ..core.base import dgcv_class
 from ..core.conversions.conversions import (
     allToReal,
@@ -107,6 +106,8 @@ from ..core.vector_fields_and_differential_forms import (
     exteriorDerivative,
     get_VF,
 )
+from ..eds import zero_form_class
+from ..singularities._loci import singular_factors
 from .complex_structures import Del, DelBar
 from .filtered_structures import distribution, filtration_class
 from .filtered_structures._distribution import _flag_span
@@ -144,10 +145,41 @@ def _complex_fraction(value):
         return None
     return a, b
 
+
+def _expansion_determinant(rows):
+    size = len(rows)
+    if size > 12:
+        return matrix_dgcv(rows).det()
+    minors = {}
+
+    def minor(k, columns):
+        if k == size:
+            return 1
+        key = (k, columns)
+        if key not in minors:
+            total, sign = 0, 1
+            for position, c in enumerate(columns):
+                entry = rows[k][c]
+                if not _scalar_is_zero(entry):
+                    rest = columns[:position] + columns[position + 1 :]
+                    total = total + sign * entry * minor(k + 1, rest)
+                sign = -sign
+            minors[key] = total
+        return minors[key]
+
+    return minor(0, tuple(range(size)))
+
+
 class CR_structure(dgcv_class):
     """
     Represents local CR structure on a real submanifold in complex space given locally by defining equations.
     """
+
+    _singularity_source_labels = {
+        "CR_distribution": "the frame of the CR distribution",
+        "Freeman_filtration": "the Freeman filtration",
+        "Levi_form": "the Levi determinant",
+    }
 
     def __init__(
         self,
@@ -352,6 +384,10 @@ class CR_structure(dgcv_class):
         self._Freeman_filtration = None
         self._Freeman_filtration_list = None
         self._Freeman_divisors = None
+        self._Freeman_frame_factors = None
+        self._singularity_record = dict()
+        self._singularity_queue = []
+        self._singularities_scope = None
         self._real_def_eqns_cache = None
         self._symmetries = dict()
 
@@ -713,7 +749,11 @@ class CR_structure(dgcv_class):
             self._compute_Freeman_filtration()
         return self._Freeman_filtration
 
-    def _compute_Freeman_filtration(self, track_singularities=False):
+    def _compute_Freeman_filtration(self, track_singularities=None):
+        if track_singularities is None:
+            track_singularities = get_dgcv_settings_registry().get(
+                "surface_singularities_automatically", True
+            )
         levels = [list(self.holomorphic_CR_distribution.vf_basis)]
         local_vars = _disposable_symbols(create_key("var"), len(levels[0]))
         if self.default_coordinate_format == "complex":
@@ -759,8 +799,11 @@ class CR_structure(dgcv_class):
             )
             for base in alligned_bases
         ]
+        if divisors is not None:
+            self._queue_Freeman_singularities()
+            self._singularities_scope = "default"
 
-    def _Freeman_level_equations(self, general_elem, level, first):
+    def _Freeman_level_equations(self, general_elem, level, first, frame_factors=None):
         antihol = self.antiholomorphic_CR_distribution.vf_basis
         if first:
             eqns = []
@@ -777,6 +820,8 @@ class CR_structure(dgcv_class):
             polynomial_bases=True,
             coherent_coordinates_checked=True,
         )
+        if frame_factors is not None:
+            frame_factors.extend(self._scale_factors(phis, "vf"))
         return [
             expand(phi(LieDerivative(general_elem, vf)))
             for vf in antihol
@@ -785,6 +830,8 @@ class CR_structure(dgcv_class):
 
     def _Freeman_descent(self, levels, local_vars, track_singularities):
         divisors = []
+        frame_factors = [] if track_singularities else None
+        self._Freeman_frame_factors = frame_factors
         first = True
         while len(levels[0]) > 0:
             level = levels[0]
@@ -796,7 +843,9 @@ class CR_structure(dgcv_class):
                 return [[]] + levels, None
             v_trunc = local_vars[: len(level)]
             general_elem = sum(v * elem for v, elem in zip(v_trunc, level))
-            eqns = self._Freeman_level_equations(general_elem, level, first)
+            eqns = self._Freeman_level_equations(
+                general_elem, level, first, frame_factors
+            )
             first = False
             if not track_singularities and self._Freeman_kernel_is_trivial(
                 eqns, v_trunc
@@ -865,7 +914,10 @@ class CR_structure(dgcv_class):
         for _ in range(8):
             point = {s: rational_sample() for s in symbols}
             try:
-                A = [[_complex_fraction(subs(e, point)) for e in row] for row in level_rows]
+                A = [
+                    [_complex_fraction(subs(e, point)) for e in row]
+                    for row in level_rows
+                ]
                 B = [
                     [[_complex_fraction(subs(e, point)) for e in row] for row in rows]
                     for rows in bracket_rows
@@ -966,15 +1018,11 @@ class CR_structure(dgcv_class):
             gen_solution = subs(general_elem, solution[0])
             free_vars, var_set = set(), set(v_trunc)
             for expr in solution[0].values():
-                free_vars |= {
-                    var for var in get_free_symbols(expr) if var in var_set
-                }
+                free_vars |= {var for var in get_free_symbols(expr) if var in var_set}
             zeroing = {var: 0 for var in free_vars}
             new_level = [
                 [
-                    subs(
-                        gen_solution, zeroing | {var: 1}
-                    ).scale_to_polynomial_attempt()
+                    subs(gen_solution, zeroing | {var: 1}).scale_to_polynomial_attempt()
                     for var in free_vars
                 ]
             ]
@@ -1001,6 +1049,106 @@ class CR_structure(dgcv_class):
         if len(self.Freeman_filtration.associated_graded_bases[0]) > 0:
             return "infinity"
         return self.Freeman_filtration.depth - 1
+
+    def _holomorphic_components(self, obj, dual):
+        out = []
+        for coord in self.holomorphic_coordinates:
+            ds = vmf_lookup(coord, differential_system=True).get("differential_system")
+            partner = ds.get(dual) if ds else None
+            if partner is None:
+                return None
+            value = partner(obj) if dual == "df" else obj(partner)
+            cd = getattr(value, "coeff_dict", None)
+            if cd is not None:
+                value = next(iter(cd.values()), 0)
+            out.append(value)
+        return out
+
+    def _scale_factors(self, objs, dual):
+        rows = [self._holomorphic_components(obj, dual) for obj in objs]
+        if any(row is None for row in rows):
+            return []
+        factors = []
+        for i, row in enumerate(rows):
+            for c, entry in enumerate(row):
+                if _scalar_is_zero(entry):
+                    continue
+                if all(_scalar_is_zero(r[c]) for k, r in enumerate(rows) if k != i):
+                    factors.append(entry)
+                    break
+        return factors
+
+    def _Levi_determinant(self):
+        rho = self.flattened_defining_equations[0]
+        hol = self.holomorphic_coordinates
+        anti = self.complex_coordinates[len(hol) :]
+        first = [diff(rho, var) for var in hol]
+        rows = [[0] + [diff(rho, var) for var in anti]]
+        rows += [[d] + [diff(d, var) for var in anti] for d in first]
+        return _expansion_determinant(rows)
+
+    @property
+    def _singularities(self):
+        while self._singularity_queue:
+            source, divisors, try_hard = self._singularity_queue.pop(0)
+            if callable(divisors):
+                divisors = divisors()
+            known = self._singularity_record.setdefault(source, [])
+            seen = {str(locus) for locus in known}
+            for locus in singular_factors(divisors, try_hard=try_hard):
+                if str(locus) not in seen:
+                    seen.add(str(locus))
+                    known.append(locus)
+        return self._singularity_record
+
+    def _queue_Freeman_singularities(self, try_hard=False):
+        self._singularity_record = dict()
+        self._singularity_queue = [
+            (
+                "CR_distribution",
+                self._scale_factors(self.holomorphic_CR_distribution.vf_basis, "df"),
+                try_hard,
+            ),
+            (
+                "Freeman_filtration",
+                [d for level in self._Freeman_divisors for d in level]
+                + list(self._Freeman_frame_factors or ()),
+                try_hard,
+            ),
+        ]
+        levels = self._Freeman_filtration_list
+        if self.CR_codimension == 1 and len(levels) > 1 and levels[1].rank == 0:
+            self._singularity_queue.append(
+                ("Levi_form", lambda: [self._Levi_determinant()], try_hard)
+            )
+
+    def _detect_singularities(self, comprehensive=False):
+        if self._singularities_scope == "comprehensive" or (
+            self._singularities_scope == "default" and not comprehensive
+        ):
+            return
+        if self.default_coordinate_format != "complex":
+            twin = CR_structure(
+                self.holomorphic_coordinates,
+                self.graph_equations
+                if self.graph_format
+                else list(self.flattened_defining_equations),
+                parameters=self.parameters,
+            )
+            twin._detect_singularities(comprehensive=comprehensive)
+            self._singularity_queue = []
+            self._singularity_record = {
+                source: singular_factors(
+                    [allToReal(locus) for locus in loci], try_hard=comprehensive
+                )
+                for source, loci in twin._singularities.items()
+            }
+        else:
+            if self._Freeman_divisors is None:
+                self._compute_Freeman_filtration(track_singularities=True)
+            if comprehensive:
+                self._queue_Freeman_singularities(try_hard=True)
+        self._singularities_scope = "comprehensive" if comprehensive else "default"
 
     def _recover_graph_equations(self):
         if self._recovered_graph_cache is not None:
@@ -1100,6 +1248,7 @@ class CR_structure(dgcv_class):
                 f"{', '.join(['[' + str(var) + '] = ' + str(w) for var, w in zip(self.holomorphic_coordinates, coordinate_weights)])}"
             )
             print(" ")
+
         def _report_start(weight):
             if report_progress:
                 print(f"Computing symmetries of weight {weight}:")
@@ -1125,7 +1274,9 @@ class CR_structure(dgcv_class):
         threaded = bool(thread_count())
         ordered = sorted(pending, key=lambda weight: -weight) if threaded else pending
         if threaded and report_progress and pending:
-            print(f"Computing symmetries of weights {', '.join(str(w) for w in pending)} in parallel:")
+            print(
+                f"Computing symmetries of weights {', '.join(str(w) for w in pending)} in parallel:"
+            )
         computed = dict(
             zip(
                 ordered,
@@ -1275,7 +1426,6 @@ def weightedHomogeneousVF(
     return out
 
 
-
 def _column_assembly(
     graph_function,
     graph_variable,
@@ -1299,7 +1449,9 @@ def _column_assembly(
                 continue
             exps_list = [
                 exps
-                for exps in _weighted_exponent_tuples([sign * w for w in w0], sign * degs[k0])
+                for exps in _weighted_exponent_tuples(
+                    [sign * w for w in w0], sign * degs[k0]
+                )
                 if all(
                     sum(e * wj for e, wj in zip(exps, weight_systems[k])) == degs[k]
                     for k in range(len(degs))
@@ -1318,7 +1470,9 @@ def _column_assembly(
     graph_vars = [allToReal(v) for v in _as_list(graph_variable)]
     graph_defs = [allToReal(f) for f in _as_list(graph_function)]
     if len(graph_vars) != len(graph_defs):
-        raise ValueError("`graph_variable` and `CR_defining_expr` must have the same length.")
+        raise ValueError(
+            "`graph_variable` and `CR_defining_expr` must have the same length."
+        )
 
     def restrict(expr):
         for var, val in zip(graph_vars, graph_defs):
@@ -1341,10 +1495,20 @@ def _column_assembly(
         return None
     imu = imag_unit()
     unknowns = [
-        (symbol(f"ALoc{weight_tag}_{j}_{idx}", assumptions={"real": True}), j, mono, False)
+        (
+            symbol(f"ALoc{weight_tag}_{j}_{idx}", assumptions={"real": True}),
+            j,
+            mono,
+            False,
+        )
         for j, idx, mono in terms
     ] + [
-        (symbol(f"BLoc{weight_tag}_{j}_{idx}", assumptions={"real": True}), j, mono, True)
+        (
+            symbol(f"BLoc{weight_tag}_{j}_{idx}", assumptions={"real": True}),
+            j,
+            mono,
+            True,
+        )
         for j, idx, mono in terms
     ]
 
@@ -1369,7 +1533,9 @@ def _column_assembly(
                     imag_col[(e, exps)] = -b
                 continue
             prod = expand(prod)
-            _g, monoms, cs = poly_terms(prod, gens, assume_polynomial=True, parameters=parameters)
+            _g, monoms, cs = poly_terms(
+                prod, gens, assume_polynomial=True, parameters=parameters
+            )
             for exps, c in zip(monoms, cs):
                 a = re(c)
                 b = im(c)
@@ -1400,7 +1566,9 @@ def _column_assembly(
     grouped = [[] for _ in coords]
     for u, j, mono, imaginary in unknowns:
         grouped[j].append((imu * u if imaginary else u) * mono)
-    coeffs = [zero_form_class._dgcv_multiadd(group) if group else None for group in grouped]
+    coeffs = [
+        zero_form_class._dgcv_multiadd(group) if group else None for group in grouped
+    ]
     vf = None
     for c, Dz in zip(coeffs, Dz_list):
         if c is None:
@@ -1409,7 +1577,9 @@ def _column_assembly(
         vf = term if vf is None else vf + term
     if vf is None:
         vf = type(Dz_list[0])(coeff_dict={tuple(): 0}, data_shape="all")
-    solutions = solve_dgcv(eqns, unknowns_t, method="linear_parametric", simplify_result=False)
+    solutions = solve_dgcv(
+        eqns, unknowns_t, method="linear_parametric", simplify_result=False
+    )
     return vf, eqns, unknowns_t, solutions
 
 
@@ -1444,7 +1614,9 @@ def findWeightedCRSymmetries(
     if returnAllformats:
         returnVectorFieldBasis = True
 
-    weight_tag = "_" + "_".join(str(w).replace("-", "m").replace("/", "o") for w in sym_weight_list)
+    weight_tag = "_" + "_".join(
+        str(w).replace("-", "m").replace("/", "o") for w in sym_weight_list
+    )
 
     def _coord_ri_from_vmf(coords):
         out = set()
@@ -1542,7 +1714,9 @@ def findWeightedCRSymmetries(
                 if query_dgcv_categories(expr, "polynomial")
                 else polynomial_dgcv(expr, poly_gens_vars)
             )
-            coef_eqns.extend([allToReal(c) for c in P.get_coeffs(formatting="unformatted")])
+            coef_eqns.extend(
+                [allToReal(c) for c in P.get_coeffs(formatting="unformatted")]
+            )
 
         solutions = solve_dgcv(
             coef_eqns, unknowns_t, method="linear_parametric", simplify_result=False
@@ -1778,12 +1952,15 @@ def model2Nondegenerate(
             ]
         else:
             weights = None
-        return CR_structure(
+        CRs = CR_structure(
             holomorphic_coor,
             {tc_info["relatives"]["imag"]: graph},
             parameters=parameters,
             weights=weights,
         )
+        if return_matrices:
+            return CRs, hFun, sFun
+        return CRs
     if return_matrices:
         return result, hFun, sFun
     return result

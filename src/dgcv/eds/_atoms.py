@@ -23,7 +23,13 @@ from collections import Counter
 from fractions import Fraction
 from functools import total_ordering
 
-from ..core.base import dgcv_class
+from .._aux._backends import _engine as _engine_mod
+from .._aux._backends._calculus import diff as _routed_diff
+from .._aux._backends._cls_coercion import register_legacy_sympy_class
+from .._aux._backends._engine import engine_kind
+from .._aux._backends._symbolic_router import conjugate as _routed_conjugate
+from .._aux._backends._symbolic_router import register_zero_test
+from .._aux._backends._types_and_constants import expr_numeric_types
 from .._aux._utilities._config import (
     dgcv_warning,
     get_dgcv_settings_registry,
@@ -37,13 +43,7 @@ from .._aux.printing.printing._eds import (
     ordinal_latex,
 )
 from .._aux.printing.printing._string_processing import _process_var_label
-from .._aux._backends._calculus import diff as _routed_diff
-from .._aux._backends._cls_coercion import register_legacy_sympy_class
-from .._aux._backends import _engine as _engine_mod
-from .._aux._backends._engine import engine_kind
-from .._aux._backends._symbolic_router import register_zero_test
-from .._aux._backends._symbolic_router import conjugate as _routed_conjugate
-from .._aux._backends._types_and_constants import expr_numeric_types
+from ..core.base import dgcv_class
 
 _nf_hooks = {}
 
@@ -53,6 +53,8 @@ def _builtin():
     if kind is None:
         kind = engine_kind()
     return kind == "builtin"
+
+
 from ._roles import (
     ASSUMPTION_NAMES,
     CONJUGATE_ROLE,
@@ -60,6 +62,7 @@ from ._roles import (
     NON_INHERITED_MARKERS,
     REAL_IMPLYING_ASSUMPTIONS,
     ROLE_MARKERS,
+    canonical_assumptions,
     family_of_label,
     parse_assumptions,
     role_of_label,
@@ -259,6 +262,19 @@ def _family_entry(label):
     return _family_of(label)[1]
 
 
+_constant_symbol_names = set()
+
+
+def _engine_symbol_name(obj):
+    flag = getattr(obj, "is_symbol", False)
+    if callable(flag):
+        try:
+            flag = flag()
+        except Exception:
+            return None
+    return str(obj) if flag is True else None
+
+
 def _assumption_record(atom, create=False):
     family = _family_entry(atom.label)
     if family is None:
@@ -283,7 +299,9 @@ def _independence_rules(independent_of, coframe_independants):
         else [independent_of]
     )
     for form in forms:
-        if not isinstance(form, abstract_differential_form_atom):
+        if not isinstance(form, abstract_differential_form_atom) and not (
+            isinstance(form, abstract_differential_form_monomial) and form._lone
+        ):
             raise TypeError(
                 "`independent_of` expects 1-forms of a coframe or a dictionary {coframe: indices}"
             )
@@ -301,10 +319,20 @@ def _mapped_independence(rules, conjugate=False):
 
 
 def _independent_of_form(rules, form):
-    return any(
+    if any(
         form in other.forms and other.forms.index(form) in indices
         for other, indices in rules.items()
-    )
+    ):
+        return True
+    home = getattr(form, "primary_coframe", None)
+    if home is None or getattr(home, "_origin", None) is None:
+        return False
+    index = home.forms.index(form)
+    while home._origin is not None:
+        home = home._origin
+        if index in rules.get(home, ()):
+            return True
+    return False
 
 
 def _declare_real(system_label, family, pair):
@@ -358,7 +386,7 @@ class zero_form_atom(dgcv_class):
             raise TypeError(
                 f"label must be type `str`. Instead received `{type(label)}`\n given label: {label}"
             )
-
+        self._dgcv_extD_hook = None
         if coframe_independants is None:
             coframe_independants = {}
         if assumptions is not None:
@@ -424,12 +452,18 @@ class zero_form_atom(dgcv_class):
         )
 
     is_minus_one = False
+    _any_extD_declared = False
 
     def __dgcv_solve_bridge__(self, bridge):
         if engine_kind() == "builtin":
             return [self]
         bridge.register_lifter("eds", _eds_lift)
         return [bridge.standin(self, str(self))]
+
+    def _set_dgcv_extD_hook(self, value):
+        self._dgcv_extD_hook = value
+        if value is not None:
+            zero_form_atom._any_extD_declared = True
 
     def diff(self, *args, **kwargs):
         if engine_kind() != "builtin":
@@ -576,6 +610,7 @@ class zero_form_atom(dgcv_class):
             else:
                 declared.update(dict.fromkeys(item, True))
         declared.update(flags)
+        declared = canonical_assumptions(declared)
         for name, value in declared.items():
             if name not in ASSUMPTION_NAMES or not isinstance(value, bool):
                 raise ValueError(
@@ -591,16 +626,23 @@ class zero_form_atom(dgcv_class):
                 f"`{self.label}` is not registered in the variable management framework; "
                 "create it with `createZeroForm` before declaring assumptions"
             )
-        if (label_level or independent_of is not None or differential is not None) and self._has_indices():
+        if (
+            label_level or independent_of is not None or differential is not None
+        ) and self._has_indices():
             names = sorted(label_level) + [
                 name
-                for name, value in (("independent_of", independent_of), ("differential", differential))
+                for name, value in (
+                    ("independent_of", independent_of),
+                    ("differential", differential),
+                )
                 if value is not None
             ]
             raise ValueError(
                 f"declare {', '.join(f'`{n}`' for n in names)} on the zero form `{self.label}` itself, not on a derivative"
             )
-        writes = self._check_records(differential, label_level, declared, independent_of)
+        writes = self._check_records(
+            differential, label_level, declared, independent_of
+        )
         if writes:
             owner = differential.primary_coframe
             owner._write_potentials(writes)
@@ -638,9 +680,13 @@ class zero_form_atom(dgcv_class):
         return self
 
     def _check_records(self, differential, label_level, declared, independent_of):
-        real = "real" in label_level or any(declared.get(name) for name in REAL_IMPLYING_ASSUMPTIONS)
+        real = "real" in label_level or any(
+            declared.get(name) for name in REAL_IMPLYING_ASSUMPTIONS
+        )
         constant = "constant" in label_level
-        rules = {} if independent_of is None else _independence_rules(independent_of, None)
+        rules = (
+            {} if independent_of is None else _independence_rules(independent_of, None)
+        )
         home = self.primary_coframe
         if differential is None:
             row = None if home is None else home._potential_index.get(self)
@@ -655,9 +701,13 @@ class zero_form_atom(dgcv_class):
             return None
         owner = getattr(differential, "primary_coframe", None)
         if owner is None:
-            raise ValueError("`differential` must be a basis 1-form of a registered coframe")
+            raise ValueError(
+                "`differential` must be a basis 1-form of a registered coframe"
+            )
         if home is not None and home is not owner:
-            raise ValueError(f"{differential} belongs to another coframe than {self.label}")
+            raise ValueError(
+                f"{differential} belongs to another coframe than {self.label}"
+            )
         owner._check_differential(
             differential,
             self.label,
@@ -870,7 +920,9 @@ class zero_form_atom(dgcv_class):
         constraints = kws.pop("constraints", None)
         with_conjugates = kws.pop("with_conjugates", True)
         if constraints is not None:
-            return _simplify_under_constraints(self, constraints, with_conjugates, **kws)
+            return _simplify_under_constraints(
+                self, constraints, with_conjugates, **kws
+            )
         return self
 
     def __mul__(self, other):
@@ -1042,7 +1094,9 @@ class zero_form_atom(dgcv_class):
 
     def is_primitive(self, other, returnCD=False):
         "compute if other element is a coframe derivative (of some order) of self"
-        if isinstance(other, zero_form_class) and isinstance(other.base, zero_form_atom):
+        if isinstance(other, zero_form_class) and isinstance(
+            other.base, zero_form_atom
+        ):
             other = other.base
         trip = False
         trailingCD = tuple()
@@ -1066,11 +1120,20 @@ class zero_form_atom(dgcv_class):
         return trip
 
     def is_diff_corollary(self, other, returnCD=False):
-        if isinstance(other, zero_form_class) and isinstance(other.base, zero_form_atom):
+        if isinstance(other, zero_form_class) and isinstance(
+            other.base, zero_form_atom
+        ):
             return other.base.is_primitive(self, returnCD=returnCD)
         if isinstance(other, zero_form_atom):
             return other.is_primitive(self, returnCD=returnCD)
-        return False
+        trip = (
+            bool(self.coframe_derivatives)
+            and "engine_symbol" in self._markers
+            and _engine_symbol_name(other) == self.label
+        )
+        if returnCD:
+            return trip, self.coframe_derivatives if trip else tuple()
+        return trip
 
     def as_coeff_Mul(self, **kwds):
         return 1, self
@@ -1081,7 +1144,9 @@ class zero_form_atom(dgcv_class):
     def _subs_dgcv(self, data, with_diff_corollaries=False, with_conjugates=None):
         # an alias for regular subs so that other functions can know the with_diff_corollaries keyword is available
         return self.subs(
-            data, with_diff_corollaries=with_diff_corollaries, with_conjugates=with_conjugates
+            data,
+            with_diff_corollaries=with_diff_corollaries,
+            with_conjugates=with_conjugates,
         )
 
     def subs(self, data, with_diff_corollaries=False, with_conjugates=None):
@@ -1099,7 +1164,9 @@ class zero_form_atom(dgcv_class):
                 )
 
         if isinstance(data, dict):
-            close = with_diff_corollaries if with_conjugates is None else with_conjugates
+            close = (
+                with_diff_corollaries if with_conjugates is None else with_conjugates
+            )
             if close:
                 data = _conjugate_closure(data, "subs")
             if with_diff_corollaries:
@@ -1119,9 +1186,9 @@ class zero_form_atom(dgcv_class):
                             )
             if self in data:
                 new_value = data[self]
-                if isinstance(new_value, (zero_form_atom, zero_form_class)) or isinstance(
-                    new_value, expr_numeric_types()
-                ):
+                if isinstance(
+                    new_value, (zero_form_atom, zero_form_class)
+                ) or isinstance(new_value, expr_numeric_types()):
                     return new_value
                 else:
                     raise TypeError(
@@ -1315,10 +1382,10 @@ class zero_form_atom(dgcv_class):
                         sup=",".join(upper_list),
                     )
             else:
-                head, sup, own, sep = label_derivative_parts(first_part)
+                head, sup, own, _ = label_derivative_parts(first_part)
                 if own:
                     return derivative_index_tex(
-                        head, own, derivatives, conjugated=conjugated, sep=sep, sup=sup
+                        head, own, derivatives, conjugated=conjugated, sep=";", sup=sup
                     )
 
         # Extract partial derivative indices

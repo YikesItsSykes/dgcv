@@ -395,9 +395,6 @@ def decompose(
     else:
         if variables_to_constrain:
             vtcnames = {str(x) for x in variables_to_constrain}
-            compset = {x for x in variables if str(x) not in vtcnames}
-        else:
-            compset = variables
         free = {x for x in free if str(x) in varnames}
     if use_disposable_solve_vars and free:
         return decompose(
@@ -427,7 +424,9 @@ def decompose(
             )[0]
             params = tuple(params)
         elif isinstance(new_parameters_label, str) and new_parameters_label:
-            params = tuple(symbol(f"{new_parameters_label}{i}") for i in range(len(free)))
+            params = tuple(
+                symbol(f"{new_parameters_label}{i}") for i in range(len(free))
+            )
         else:
             params = tuple(_disposable_symbols(create_key(prefix="param"), len(free)))
 
@@ -464,9 +463,7 @@ def _decompose_over_number_field(
     eqns = obj - general_combination
 
     if hasattr(eqns, "__dgcv_zero_obstr__"):
-        eqns = [
-            eqn for eqn in eqns.__dgcv_zero_obstr__[0] if not _scalar_is_zero(eqn)
-        ]
+        eqns = [eqn for eqn in eqns.__dgcv_zero_obstr__[0] if not _scalar_is_zero(eqn)]
     exhaustion_tree = {0: {tuple(free_symbols): list(eqns)}}
     for order in range(order_bound):
         if order not in exhaustion_tree:

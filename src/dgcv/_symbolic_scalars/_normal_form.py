@@ -18,7 +18,17 @@ from . import _poly
 _ONE = {(): 1}
 _HOOKS = {}
 LeafKey = namedtuple("LeafKey", "conjugated kind rank name order args")
-NUMBER_RADICAL, CONSTANT, ATOM, FUNCTION, ELEMENTARY, RADICAL, POWER, OPAQUE = range(8)
+(
+    NUMBER_RADICAL,
+    CONSTANT,
+    ATOM,
+    FUNCTION,
+    ELEMENTARY,
+    RADICAL,
+    POWER,
+    INTEGRAL,
+    OPAQUE,
+) = range(9)
 _DIGIT_RUNS = re.compile(r"(\d+)")
 
 
@@ -47,6 +57,8 @@ class _CompoundLeaf(_BuiltinLeaf):
     _compound = True
     _dgcv_category = "builtin_function"
     _head_kind = 0
+    _diff_wrt = None
+    _subs_data = None
 
     def _kind_bits(self):
         k = self._head_kind
@@ -409,11 +421,15 @@ class RF:
                     leaf, target
                 ):
                     continue
-                inner = RF({}, canonical=True)
-                for pk, arg in leaf.partials():
-                    d_arg = nf_from_base(arg).diff(gid)
-                    if not d_arg.is_zero:
-                        inner = inner + pk * d_arg
+                own = leaf._diff_wrt
+                if own is not None:
+                    inner = own(gid)
+                else:
+                    inner = RF({}, canonical=True)
+                    for pk, arg in leaf.partials():
+                        d_arg = nf_from_base(arg).diff(gid)
+                        if not d_arg.is_zero:
+                            inner = inner + pk * d_arg
 
                 if not inner.is_zero:
                     total = total + self._partial(g) * inner

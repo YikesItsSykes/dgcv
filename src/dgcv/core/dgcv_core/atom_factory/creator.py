@@ -3,7 +3,11 @@ from __future__ import annotations
 from numbers import Integral
 from typing import List, Literal
 
-from ...._aux._utilities._config import dgcv_warning, get_dgcv_settings_registry
+from ...._aux._utilities._config import (
+    dgcv_warning,
+    get_dgcv_settings_registry,
+    get_variable_registry,
+)
 from ...._aux._vmf._safeguards import (
     retrieve_passkey,
     retrieve_public_key,
@@ -13,6 +17,34 @@ from ...combinatorics.combinatorics import carProd
 from .atoms import indexing_places, variableProcedure
 from .holo import complexVarProc
 from .systems import varWithVF
+
+_parameter_words = ("parameter", "constant", "parameters")
+
+
+def _split_parameter_tag(assumptions):
+    if isinstance(assumptions, str):
+        return (True, None) if assumptions in _parameter_words else (False, assumptions)
+    if isinstance(assumptions, dict):
+        tagged = any(assumptions.get(word) is True for word in _parameter_words)
+        return tagged, {k: v for k, v in assumptions.items() if k not in _parameter_words}
+    if isinstance(assumptions, (list, tuple, set)):
+        tagged = any(word in assumptions for word in _parameter_words)
+        return tagged, [entry for entry in assumptions if entry not in _parameter_words]
+    return False, assumptions
+
+
+def _record_parameter_tags(houses, tag_all, targeted):
+    registry = get_variable_registry()
+    for branch in ("standard_variable_systems", "complex_variable_systems"):
+        systems = registry.get(branch, {})
+        for house in houses:
+            relatives = systems.get(house, {}).get("variable_relatives", {})
+            for name, data in relatives.items():
+                if not isinstance(data, dict):
+                    continue
+                family = data.get("complex_family") or ()
+                if tag_all or name in targeted or any(str(member) in targeted for member in family):
+                    data["parameter"] = True
 
 
 def createVariables(
@@ -79,9 +111,9 @@ def createVariables(
         namespace under `variable_label` (or each label if a list is provided). For complex systems, this creates a
         multi-index complex variable system with holomorphic/antiholomorphic and real/imaginary parts.
 
-    assumptions : dict, optional
-        This can be a dictionary carrying optional assumptions. Currently supported assumptions are
-        {'real':bool, 'nonnegative':bool, 'positive':bool}. Include any of those keys with a boolean value to apply the assumption.
+    assumptions : dict or str, optional
+        Supported keys: 'real', 'nonnegative', 'positive', 'parameter'. Give a dict of keys with boolean values, or a
+        single key as a string, e.g. `assumptions='real'`.
 
     remove_guardrails : bool, optional
         If set to True, bypasses dgcv's safeguard system for variable labeling, allowing one to overwrite certain
@@ -115,6 +147,18 @@ def createVariables(
     - Use `vmf_summary()` for a clear summary of variables created and tracked within the dgcv VMF.
     """
     supported_assumptions = {"real", "nonnegative", "positive"}
+    parameter_tag, assumptions = _split_parameter_tag(assumptions)
+    targeted_parameters = set()
+    if isinstance(targeted_assumptions, dict):
+        stripped = {}
+        for name, value in targeted_assumptions.items():
+            tagged, rest = _split_parameter_tag(value)
+            if tagged:
+                targeted_parameters.add(name)
+                if not rest:
+                    continue
+            stripped[name] = rest
+        targeted_assumptions = stripped
     if assumptions is None:
         assumptions = dict()
     elif isinstance(assumptions, (list, tuple, set)):
@@ -142,7 +186,7 @@ def createVariables(
                 break
             if isinstance(v, (list, tuple, set)):
                 for key in v:
-                    if isinstance(key, "str") and key in supported_assumptions:
+                    if isinstance(key, str) and key in supported_assumptions:
                         new_k_v[k] = new_k_v.get(k, {}) | {key: True}
             elif isinstance(v, dict):
                 new_k_v[k] = {
@@ -330,6 +374,8 @@ def createVariables(
             assumptions=assumptions,
             targeted_assumptions=targeted_assumptions,
         )
+        if parameter_tag or targeted_parameters:
+            _record_parameter_tags(variable_label, parameter_tag, targeted_parameters)
         return rv if rv is not None else None
 
     if withVF:
@@ -346,6 +392,8 @@ def createVariables(
             assumptions=assumptions,
             targeted_assumptions=targeted_assumptions,
         )
+        if parameter_tag or targeted_parameters:
+            _record_parameter_tags(variable_label, parameter_tag, targeted_parameters)
         return rv if rv is not None else None
 
     pk = retrieve_passkey()
@@ -365,4 +413,6 @@ def createVariables(
         assumptions=assumptions,
         targeted_assumptions=targeted_assumptions,
     )
+    if parameter_tag or targeted_parameters:
+        _record_parameter_tags(variable_label, parameter_tag, targeted_parameters)
     return rv if rv is not None else None

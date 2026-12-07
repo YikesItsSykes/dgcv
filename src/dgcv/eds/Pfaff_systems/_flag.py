@@ -47,6 +47,12 @@ from ._util import (
 _exact_chain_work_limit = 100000
 
 
+_exact_choice_work_limit = 500
+
+
+_exact_coframe_mass_limit = 100
+
+
 _cas_characters_per_term = 12
 
 
@@ -175,6 +181,12 @@ def _polar_rank(polar):
     return _polar_general_solution(polar, _symbols("s_", polar.ncols))[2]
 
 
+def _no_generic_choice():
+    return ValueError(
+        f"no generic choice of the integral flag's weights was found in {_sample_tries} random tries"
+    )
+
+
 def _flag_weights(flag, f):
     free = set().union(*(_free(entry) for v in flag for entry in v)) if flag else set()
     return [w for p in range(1, len(flag) + 1) for w in _symbols(f"t_{p}_", f) if w in free]
@@ -193,9 +205,7 @@ def _specialized_flag(matrices, f, flag, ranks, rng):
             for p in range(1, len(flag) + 1)
         ):
             return numeric, sample
-    raise ValueError(
-        f"no generic choice of the integral flag's weights was found in {_sample_tries} random tries"
-    )
+    raise _no_generic_choice()
 
 
 def _sampled_level(matrices, f, flag, vector, rng):
@@ -214,9 +224,7 @@ def _sampled_level(matrices, f, flag, vector, rng):
         if best is None or rank > best[2]:
             best = (numeric, sample, rank)
     if best is None:
-        raise ValueError(
-            f"no generic choice of the integral flag's weights was found in {_sample_tries} random tries"
-        )
+        raise _no_generic_choice()
     return best
 
 
@@ -239,6 +247,41 @@ def _sampled_run(matrices, f, exact_flag, exact_ranks, rng):
             return _chain_data(flag + [vector], ranks, [], tuple(samples))
         flag = flag + [numeric]
         samples.append(sample)
+
+
+def _kernel_basis(rows, pivot_rows, width):
+    basis = []
+    for j in range(width):
+        if j in pivot_rows:
+            continue
+        vector = [0] * width
+        vector[j] = 1
+        for col, row in pivot_rows.items():
+            vector[col] = -rows[row][j]
+        basis.append(vector)
+    return basis
+
+
+def _numeric_run(matrices, f, rng):
+    matrices = [
+        matrix
+        for matrix in matrices
+        if any(not _scalar_is_zero(matrix[i, j]) for i in range(f) for j in range(i))
+    ]
+    flag, ranks = [], []
+    basis = [_unit(f, k) for k in range(f)]
+    while True:
+        vector = [0] * f
+        for member in basis:
+            weight = rng.randint(-_sample_bound, _sample_bound) or 1
+            vector = _add(vector, _scale(member, weight))
+        flag.append(_tidy(vector))
+        p = len(flag)
+        rank, _, rows, pivot_rows = _exact_polar_level(_polar(matrices, flag, f), None)
+        ranks.append(rank)
+        if rank >= f - p or p >= f:
+            return flag, ranks
+        basis = _kernel_basis(rows, pivot_rows, f)
 
 
 def _combination(basis, prefix):
@@ -278,6 +321,29 @@ def _one_hot(general, params):
 def _polar_basis(polar, f):
     params = _disposable_symbols(create_key(prefix="ps"), f)
     return _one_hot(_polar_solution(polar, params), params)
+
+
+def _characters(ranks):
+    return tuple(ranks[:1]) + tuple(ranks[q] - ranks[q - 1] for q in range(1, len(ranks)))
+
+
+@dataclass(frozen=True)
+class _numeric_chart_data:
+    choice: tuple
+    rest: tuple
+    frame: tuple
+    matrices: tuple
+
+
+@dataclass(frozen=True)
+class _rank_data:
+    chart: object
+    polar_ranks: tuple
+    characters: tuple
+    genre: int | None
+    singularities: tuple
+    exact_levels: int | None = None
+    points: tuple = ()
 
 
 @dataclass(frozen=True)

@@ -321,7 +321,7 @@ def _warm_summary(system, at, threshold, on_update):
         (
             "chain",
             "computing the polar system ranks, the characters and the genre",
-            lambda: system._warm_caches(at),
+            lambda: system._ranks(at),
         ),
         (
             "integrable",

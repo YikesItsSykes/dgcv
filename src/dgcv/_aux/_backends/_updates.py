@@ -62,6 +62,8 @@ baseline_defaults: Dict[str, Any] = {
     "_creator_label_collision_check": False,
     "_conjugate_registered_variables": False,
     "_conjugate_standard_symbols": False,
+    "_semicolon_derivative_indices": False,
+    "_formal_engine_symbols": False,
     "forgo_CAS_provenance_pruning": False,
     "forgo_builtin_probabilistic_shortcuts": False,
     "basis_minting": "always",
@@ -91,6 +93,8 @@ changes: Tuple[Tuple[str, Dict[str, Any]], ...] = (
             "_creator_label_collision_check": True,
             "_conjugate_registered_variables": True,
             "_conjugate_standard_symbols": True,
+            "_semicolon_derivative_indices": True,
+            "_formal_engine_symbols": True,
         },
     ),
 )

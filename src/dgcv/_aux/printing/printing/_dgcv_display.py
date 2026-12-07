@@ -258,7 +258,7 @@ def LaTeX_eqn_system(
     elif math_mode == "$":
         joiner = "$, $"
         boundary = "$"
-        penultim = joiner if conjuction.strip() == "" else f"$, {{{conjuction}}} $"
+        penultim = joiner if conjuction.strip() == "" else f"$, {conjuction} $"
     elif one_line is True:
         joiner = r", \quad "
         boundary = "$$"
@@ -270,7 +270,7 @@ def LaTeX_eqn_system(
     else:
         joiner = r",$$ $$ "
         boundary = "$$"
-        penultim = joiner if conjuction.strip() == "" else f",$$ {{{conjuction}}} $$"
+        penultim = joiner if conjuction.strip() == "" else f",$$ {conjuction} $$"
 
     if list_format is True:
         kv_pairs = [
@@ -299,7 +299,11 @@ def LaTeX_eqn_system(
                 boundary
                 + kv_pairs[0]
                 + oxc
-                + (r"\quad " if conjuction.strip() == "" else r"\quad\text{and}\quad ")
+                + (
+                    r"\quad "
+                    if conjuction.strip() == ""
+                    else rf"\quad\text{{{conjuction}}}\quad "
+                )
                 + kv_pairs[1]
                 + punct
                 + boundary
@@ -309,8 +313,8 @@ def LaTeX_eqn_system(
                 boundary
                 + kv_pairs[0]
                 + boundary
-                + oxc
-                + (" " if conjuction.strip() == "" else "and")
+                + (oxc or " ")
+                + ("" if conjuction.strip() == "" else f"{conjuction} ")
                 + boundary
                 + kv_pairs[1]
                 + punct
@@ -324,7 +328,7 @@ def LaTeX_eqn_system(
                 + (
                     r"\quad "
                     if conjuction.strip() == ""
-                    else r" \quad \text{ and }\quad "
+                    else rf" \quad \text{{ {conjuction} }}\quad "
                 )
                 + kv_pairs[1]
                 + punct
@@ -335,7 +339,7 @@ def LaTeX_eqn_system(
             + kv_pairs[0]
             + boundary
             + oxc
-            + (" " if conjuction.strip() == "" else "and")
+            + (" " if conjuction.strip() == "" else conjuction)
             + boundary
             + kv_pairs[1]
             + punct

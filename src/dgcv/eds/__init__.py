@@ -62,7 +62,10 @@ from ._forms import (
     abstract_differential_form,
     abstract_differential_form_atom,
     abstract_differential_form_monomial,
+    set_extDer_value,
+    update_extDer_value,
 )
+from ._g_structures import G_structure_data, lift_coframe_to_G_structure
 from ._vectors import (
     abst_frame,
     abstract_frame,
@@ -92,7 +95,9 @@ _expr_impl._simplify_under_constraints = _calculus._simplify_under_constraints
 _forms_impl._simplify_under_constraints = _calculus._simplify_under_constraints
 _coframes_impl._simplify_under_constraints = _calculus._simplify_under_constraints
 _bridges.transform_coframe = transform_coframe
+_coframes_impl.transform_coframe = transform_coframe
 _bridges.extDer = extDer
+_forms_impl.extDer = extDer
 _expr_impl.abstract_differential_form_atom = abstract_differential_form_atom
 _expr_impl.abstract_differential_form_monomial = abstract_differential_form_monomial
 _expr_impl.abstract_differential_form = abstract_differential_form
@@ -135,4 +140,8 @@ __all__ = [
     "DF_representation",
     "connection_form",
     "transform_coframe",
+    "lift_coframe_to_G_structure",
+    "G_structure_data",
+    "set_extDer_value",
+    "update_extDer_value",
 ]

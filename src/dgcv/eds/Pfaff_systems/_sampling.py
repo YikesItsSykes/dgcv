@@ -237,9 +237,9 @@ def _rank_drop_loci(rows, contact_count, equation_count):
     size = len(reduced)
     if len(columns) < size:
         return []
-    choices = list(itertools.combinations(columns, size))
-    if len(choices) > _minor_limit:
+    if math.comb(len(columns), size) > _minor_limit:
         return []
+    choices = list(itertools.combinations(columns, size))
     conditions = []
     for choice in choices:
         if size == 1:

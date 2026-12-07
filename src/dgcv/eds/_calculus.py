@@ -20,9 +20,14 @@ SPDX-License-Identifier: Apache-2.0
 
 import numbers
 
+from .._aux._backends._calculus import diff as _routed_diff
 from .._aux._backends._symbolic_router import (
+    _conjugation_swaps,
+    _engine_conjugate,
+    _is_real_symbol,
     _scalar_is_one,
     _scalar_is_zero,
+    _standard_conjugate_swaps,
     get_free_symbols,
 )
 from .._aux._backends._symbolic_router import conjugate as _routed_conjugate
@@ -30,11 +35,28 @@ from .._aux._backends._symbolic_router import log as _routed_log
 from .._aux._backends._symbolic_router import simplify as _routed_simplify
 from .._aux._backends._symbolic_router import subs as _routed_subs
 from .._aux._backends._types_and_constants import expr_numeric_types, expr_types
-from .._aux._utilities._config import dgcv_warning, get_variable_registry
-from .._aux._vmf.vmf import vmf_lookup
-from ._atoms import _family_entry, _independent_of_form, zero_form_atom
+from .._aux._utilities._config import (
+    dgcv_warning,
+    get_dgcv_settings_registry,
+    get_variable_registry,
+)
+from .._aux._vmf.vmf import _parameter_tagged, vmf_lookup
+from ._atoms import (
+    _constant_symbol_names,
+    _custom_conj,
+    _engine_symbol_name,
+    _family_entry,
+    _independent_of_form,
+    zero_form_atom,
+)
 from ._coframes import abstract_coframe, structure_equation_system
+from ._constants import _BuiltinLeaf
 from ._forms import (
+    _bare_scalar,
+    _coefficient_mapped,
+    _declared_extDer,
+    _is_scaled_form,
+    _is_single_form,
     abstract_differential_form,
     abstract_differential_form_atom,
     abstract_differential_form_monomial,
@@ -50,19 +72,41 @@ def _coframe_name(cf):
     return repr(cf)
 
 
+def _entry_map(obj):
+    if isinstance(
+        obj, (zero_form_atom, zero_form_class, _coefficient_mapped, _BuiltinLeaf)
+    ) or isinstance(obj, expr_numeric_types()):
+        return None
+    for name in ("__dgcv_apply__", "_dgcv_eds_applyfunc"):
+        hook = getattr(obj, name, None)
+        if callable(hook):
+            return hook
+    return None
+
+
+def _described(obj):
+    if _entry_map(obj) is None:
+        return str(obj)
+    return f"this {type(obj).__name__}"
+
+
+def _atom_coframes(expr):
+    return {
+        atom.primary_coframe
+        for atom in get_free_symbols(expr)
+        if isinstance(atom, zero_form_atom)
+    } - {None}
+
+
 def _primary_of(expr):
     if isinstance(expr, zero_form_atom):
         return expr.primary_coframe
-    if isinstance(expr, zero_form_class):
-        found = {
-            atom.primary_coframe
-            for atom in expr.free_symbols
-            if isinstance(atom, zero_form_atom)
-        } - {None}
+    if isinstance(expr, zero_form_class) or _entry_map(expr) is not None:
+        found = _atom_coframes(expr)
         if len(found) > 1:
             names = ", ".join(sorted(_coframe_name(cf) for cf in found))
             raise ValueError(
-                f"{expr} involves zero forms of different coframes ({names}); pass the coframe to differentiate against"
+                f"{_described(expr)} involves zero forms of different coframes ({names}); pass the coframe to differentiate against"
             )
         return found.pop() if found else None
     if isinstance(expr, abstract_differential_form_atom):
@@ -71,6 +115,8 @@ def _primary_of(expr):
         if expr.label is None:
             return _primary_of(expr.coeff) if expr.degree == 0 else None
         return expr._seperated_form[0].primary_coframe
+    if _is_scaled_form(expr):
+        return _primary_of(expr._seperated_form[0])
     return None
 
 
@@ -119,16 +165,23 @@ def _frame_coefficient_coframe(coframe, coeff):
 def _monomial_frame_coframe(factors, coeff):
     if isinstance(coeff, numbers.Number):
         return None
-    owners = {factor.primary_coframe for factor in factors if factor.degree > 0} - {None}
+    owners = {factor.primary_coframe for factor in factors if factor.degree > 0} - {
+        None
+    }
     if len(owners) != 1:
         return None
     return _frame_coefficient_coframe(owners.pop(), coeff)
 
 
 def _index_in(cf, item):
-    if isinstance(item, abstract_differential_form_atom):
+    if _is_single_form(item):
         if item in cf.forms:
             return cf.forms.index(item)
+        if any(own.label == item.label for own in cf.forms):
+            raise ValueError(
+                f"{item} is not a basis 1-form of the coframe {_coframe_name(cf)}: it is another "
+                "form with the same label (access this coframe's forms with .forms)"
+            )
         raise ValueError(
             f"{item} is not a basis 1-form of the coframe {_coframe_name(cf)}."
         )
@@ -144,16 +197,18 @@ def _index_in(cf, item):
 
 
 def _direction_of(df, cf, item):
-    if isinstance(item, abstract_differential_form_atom):
+    if _is_single_form(item):
         owner = item.primary_coframe
         if owner is None:
             raise ValueError(
                 f"{item} is not a basis 1-form of a registered coframe; pass the coframe: coframe_derivative(df, coframe, ...)."
             )
-        return owner, cf.forms.index(item) if cf is not None and item in cf.forms else owner.forms.index(item)
+        return owner, cf.forms.index(
+            item
+        ) if cf is not None and item in cf.forms else owner.forms.index(item)
     if cf is None:
         raise ValueError(
-            f"{df} has no coframe to differentiate against; pass one: coframe_derivative(df, coframe, {item}, ...)."
+            f"{_described(df)} has no coframe to differentiate against; pass one: coframe_derivative(df, coframe, {item}, ...)."
         )
     return cf, _index_in(cf, item)
 
@@ -163,7 +218,8 @@ def coframe_derivative(df, coframe=None, *cfIndex):
     Compute the coframe derivative of an expression with respect to `coframe.forms[cfIndex]`.
 
     Parameters:
-    - df: A `zeroFormAtom` or `abstract_ZF` instance.
+    - df: A `zeroFormAtom` or `abstract_ZF` instance, or an object holding such scalars
+      (e.g., `matrix_dgcv`, `array_dgcv`), which is differentiated entry by entry.
     - coframe: The coframe basis, or the first direction (an index or a basis 1-form) when the
       expression's own coframe is meant.
     - cfIndex: The indices (or basis 1-forms) w.r.t. which differentiation is performed.
@@ -180,10 +236,16 @@ def coframe_derivative(df, coframe=None, *cfIndex):
     else:
         cf = _primary_of(df)
         steps = [_direction_of(df, cf, item) for item in directions]
-    result = df
+    return _coframe_derivative_steps(df, steps)
+
+
+def _coframe_derivative_steps(df, steps):
+    entry_map = _entry_map(df)
+    if entry_map is not None:
+        return entry_map(lambda entry: _coframe_derivative_steps(entry, steps))
     for step_cf, idx in steps:
-        result = _coframe_derivative_step(result, step_cf, idx)
-    return result
+        df = _coframe_derivative_step(df, step_cf, idx)
+    return df
 
 
 def _coframe_derivative_step(df, coframe, cfIndex):
@@ -204,8 +266,12 @@ def _coframe_derivative_step(df, coframe, cfIndex):
         newDF = coeff * other
         return _coframe_derivative_step(newDF, coframe, cfIndex)
     elif isinstance(df, expr_numeric_types()):
-        if coframe.dual_frame_in_coordinates is not None and not isinstance(df, numbers.Number):
+        if isinstance(df, numbers.Number):
+            return 0
+        if coframe.dual_frame_in_coordinates is not None:
             return _frame_apply(coframe, cfIndex, df)
+        if _formal_engine_symbols():
+            return _engine_leaf_derivative(df, coframe, cfIndex)
         return 0
     else:
         if isinstance(df, abstract_differential_form_atom):
@@ -223,13 +289,16 @@ def extDer(df, coframe=None, order=1, with_canonicalize=False, with_simplify=Fal
 
     Parameters:
     - df: The differential form (`zeroFormAtom`,
-          `abstract_DF_atom`, `abstract_DF_monomial`, or `abstract_DF`).
+          `abstract_DF_atom`, `abstract_DF_monomial`, or `abstract_DF`), or an object
+          holding such forms (e.g., `matrix_dgcv`, `array_dgcv`), which is differentiated
+          entry by entry.
     - coframe: Optional `abstract_coframe` object representing the coframe.
     - order: Optional positive integer, denoting the number of times `extDer` is applied.
 
     Returns:
     - The exterior derivative of the form.
     """
+
     if hasattr(df, "_dgcv_eds_applyfunc"):
         return df._dgcv_eds_applyfunc(
             lambda elem: extDer(
@@ -241,17 +310,42 @@ def extDer(df, coframe=None, order=1, with_canonicalize=False, with_simplify=Fal
             )
         )
 
+    entry_map = _entry_map(df)
+    if entry_map is not None:
+        shared = coframe
+        if shared is None:
+            found = _atom_coframes(df)
+            shared = found.pop() if len(found) == 1 else None
+
+        def entry_extDer(entry):
+            entry_cf = coframe
+            if entry_cf is None and shared is not None and _takes_shared_coframe(entry):
+                entry_cf = shared
+            return extDer(
+                entry,
+                coframe=entry_cf,
+                order=order,
+                with_canonicalize=with_canonicalize,
+                with_simplify=with_simplify,
+            )
+
+        return entry_map(entry_extDer)
+
     if not isinstance(order, numbers.Integral) or order < 1:
         raise ValueError("`order` must be a positive integer.")
     # Recursive case for order > 1
     if order > 1:
         ddf = extDer(extDer(df, coframe=coframe), coframe=coframe, order=order - 1)
     else:
+        declared = None
         if coframe is None and isinstance(df, (zero_form_atom, zero_form_class)):
-            coframe = _primary_of(df)
-            if coframe is None:
-                markers = df._markers if hasattr(df, "_markers") else frozenset()
-                df = abstract_differential_form_atom(df, 0, _markers=markers)
+            if zero_form_atom._any_extD_declared:
+                declared = _declared_zero_form(df)
+            if declared is None:
+                coframe = _primary_of(df)
+                if coframe is None:
+                    markers = df._markers if hasattr(df, "_markers") else frozenset()
+                    df = abstract_differential_form_atom(df, 0, _markers=markers)
         if (
             coframe is None
             and isinstance(df, abstract_differential_form_atom)
@@ -261,7 +355,9 @@ def extDer(df, coframe=None, order=1, with_canonicalize=False, with_simplify=Fal
             coframe = _form_primary(df)
 
         # distribute cases to helper functions based on the type of `df`
-        if isinstance(df, zero_form_atom):
+        if declared is not None:
+            ddf = declared
+        elif isinstance(df, zero_form_atom):
             ddf = _extDer_zeroFormAtom(df, coframe)
         elif isinstance(df, zero_form_class):
             ddf = _extDer_abstract_ZF(df, coframe)
@@ -275,11 +371,11 @@ def extDer(df, coframe=None, order=1, with_canonicalize=False, with_simplify=Fal
         elif isinstance(df, abstract_differential_form):
             ddf = _extDer_abstract_DF(df, coframe)
         elif isinstance(df, expr_numeric_types()):
-            if (
-                coframe is not None
-                and coframe.dual_frame_in_coordinates is not None
-                and not isinstance(df, numbers.Number)
-            ):
+            if isinstance(df, numbers.Number):
+                return 0
+            if coframe is not None and coframe.dual_frame_in_coordinates is not None:
+                ddf = _extDer_abstract_ZF(zero_form_class(df), coframe)
+            elif _formal_engine_symbols() and _free_engine_symbols(df):
                 ddf = _extDer_abstract_ZF(zero_form_class(df), coframe)
             else:
                 return 0
@@ -299,6 +395,14 @@ def extDer(df, coframe=None, order=1, with_canonicalize=False, with_simplify=Fal
         if hasattr(ddf, "_eval_simplify"):
             return ddf._eval_simplify()
     return ddf
+
+
+def _takes_shared_coframe(entry):
+    if isinstance(entry, (zero_form_atom, zero_form_class)):
+        return not _atom_coframes(entry)
+    if isinstance(entry, (_coefficient_mapped, _BuiltinLeaf, numbers.Number)):
+        return False
+    return isinstance(entry, expr_numeric_types())
 
 
 def _extDer_zeroFormAtom(df, coframe):
@@ -322,17 +426,7 @@ def _extDer_abstract_ZF(df, coframe):
     if coframe is None:
         coframe = _primary_of(df)
     if coframe is None:
-        markers = getattr(df, "_markers", None)
-        if markers is None:
-            markers = getattr(getattr(df, "base", None), "_markers", frozenset())
-        return abstract_differential_form_atom(
-            df,
-            1,
-            ext_deriv_order=1,
-            _markers=frozenset(
-                [j for j in markers if j not in {"holomorphic", "antiholomorphic"}]
-            ),
-        )
+        return _scalar_differential(df)
 
     # Compute one-form terms using `coframe_derivative`
     oneForms = [
@@ -344,16 +438,193 @@ def _extDer_abstract_ZF(df, coframe):
     return sum(oneForms[1:], oneForms[0])
 
 
-def _owning_coframe(form):
-    primary = form.primary_coframe
-    if primary is not None:
-        return primary
-    owners = {
-        entry["coframe"]
-        for entry in get_variable_registry()["eds"]["coframes"].values()
-        if form in entry["coframe"].forms
-    }
-    return next(iter(owners)) if len(owners) == 1 else None
+class _symbol_direction:
+    dual_frame_in_coordinates = None
+
+
+_SYMBOL_DIRECTION = _symbol_direction()
+
+
+def _symbol_partial(expr, symbol):
+    if _builtin():
+        return _routed_diff(expr, symbol)
+    return _cofrDer_abstract_ZF(expr, _SYMBOL_DIRECTION, symbol)
+
+
+def _certified_constant(symbol):
+    if isinstance(symbol, zero_form_atom):
+        return symbol.is_constant or _parameter_tagged(symbol.label)
+    name = str(symbol)
+    return _parameter_tagged(name) or name in _constant_symbol_names
+
+
+def _formal_engine_symbols():
+    return get_dgcv_settings_registry().get("_formal_engine_symbols", True) is not False
+
+
+def _free_engine_symbols(expr):
+    try:
+        return get_free_symbols(expr)
+    except Exception:
+        return ()
+
+
+def _symbol_atom(symbol):
+    markers = {"engine_symbol"}
+    if _is_real_symbol(symbol):
+        markers.add("real")
+    return zero_form_atom(str(symbol), _markers=frozenset(markers))
+
+
+def _conjugate_heads(expr, symbols, constant):
+    text = str(expr)
+    if "conjugate" not in text:
+        return {}
+    swaps = _conjugation_swaps(expr)
+    swaps.update(_standard_conjugate_swaps(expr, swaps))
+    heads = {}
+    for symbol in symbols:
+        partner = swaps.get(symbol)
+        if partner is None or isinstance(symbol, zero_form_atom) or constant(symbol):
+            continue
+        head = _engine_conjugate(symbol)
+        if str(head) in text:
+            heads[head] = partner
+    return heads
+
+
+def _engine_partials(expr, constant):
+    symbols = _free_engine_symbols(expr)
+    heads = _conjugate_heads(expr, symbols, constant)
+    back = None
+    if heads:
+        expr = _routed_subs(expr, heads)
+        back = {partner: head for head, partner in heads.items()}
+        symbols = _free_engine_symbols(expr)
+    out = []
+    for symbol in sorted(symbols, key=str):
+        if constant(symbol):
+            continue
+        partial = _routed_diff(expr, symbol)
+        if _scalar_is_zero(partial):
+            continue
+        out.append((symbol, _routed_subs(partial, back) if back else partial))
+    return out
+
+
+def _engine_leaf_derivative(expr, cf, cfIndex):
+    parameters = cf.parameters
+
+    def constant(symbol):
+        return _certified_constant(symbol) or symbol in parameters
+
+    if _engine_symbol_name(expr) is not None:
+        if constant(expr):
+            return 0
+        return _cofrDer_zeroFormAtom(_symbol_atom(expr), cf, cfIndex)
+    total = None
+    for symbol, partial in _engine_partials(expr, constant):
+        term = _cofrDer_zeroFormAtom(_symbol_atom(symbol), cf, cfIndex)
+        if not _scalar_is_one(partial):
+            term = partial * term
+        total = term if total is None else total + term
+    return 0 if total is None else total
+
+
+def _declared_scalar(atom):
+    value = atom._dgcv_extD_hook
+    if value is not None:
+        return value
+    family = _family_entry(atom.label)
+    if family is None:
+        return None
+    for member in family.get("family_relatives", {}).get(atom.label, ()):
+        if member.label != atom.label:
+            value = member._dgcv_extD_hook
+            if value is not None:
+                return _custom_conj(value)
+    return None
+
+
+def _declared_zero_form(df):
+    if isinstance(df, zero_form_class):
+        df = _bare_scalar(df)
+    if isinstance(df, zero_form_atom) and not df._has_indices():
+        return _declared_scalar(df)
+    return None
+
+
+def _formal_scalar_differential(expr):
+    markers = getattr(expr, "_markers", None)
+    if markers is None:
+        markers = getattr(getattr(expr, "base", None), "_markers", frozenset())
+    return abstract_differential_form_atom(
+        expr,
+        1,
+        ext_deriv_order=1,
+        _markers=frozenset(
+            [j for j in markers if j not in {"holomorphic", "antiholomorphic"}]
+        ),
+    )
+
+
+def _scalar_differential(expr):
+    if isinstance(expr, numbers.Number):
+        return _formal_scalar_differential(expr)
+    atom = _bare_scalar(expr) if isinstance(expr, zero_form_class) else expr
+    if isinstance(atom, zero_form_atom):
+        if zero_form_atom._any_extD_declared and not atom._has_indices():
+            declared = _declared_scalar(atom)
+            if declared is not None:
+                return declared
+        if _certified_constant(atom):
+            return abstract_differential_form_atom(0, 1)
+        return _formal_scalar_differential(expr)
+    try:
+        symbols = get_free_symbols(expr)
+    except Exception:
+        symbols = ()
+    if not symbols:
+        return _formal_scalar_differential(expr)
+    back = None
+    if not _builtin() and _formal_engine_symbols():
+        leaf = atom.base if isinstance(atom, zero_form_class) else atom
+        if _engine_symbol_name(leaf) is not None:
+            if _certified_constant(leaf):
+                return abstract_differential_form_atom(0, 1)
+            return abstract_differential_form_atom(leaf, 1, ext_deriv_order=1)
+        heads = _conjugate_heads(expr, symbols, _certified_constant)
+        if heads:
+            expr = _routed_subs(expr, heads)
+            back = {partner: head for head, partner in heads.items()}
+            symbols = get_free_symbols(expr)
+    total = abstract_differential_form([])
+    for symbol in sorted(symbols, key=str):
+        if _certified_constant(symbol):
+            continue
+        partial = _symbol_partial(expr, symbol)
+        if _scalar_is_zero(partial):
+            continue
+        if back:
+            partial = _routed_subs(partial, back)
+        if isinstance(symbol, zero_form_atom):
+            d_symbol = _scalar_differential(symbol)
+        else:
+            d_symbol = abstract_differential_form_atom(symbol, 1, ext_deriv_order=1)
+        total = total + (d_symbol if _scalar_is_one(partial) else partial * d_symbol)
+    return total
+
+
+def _declared_form_derivative(df, coframe):
+    value = _declared_extDer(df)
+    if value is not None:
+        return value
+    order = df.ext_deriv_order
+    if order:
+        value = _declared_extDer(df._gen)
+        if value is not None:
+            return extDer(value, coframe=coframe, order=order)
+    return df._formal_derivative()
 
 
 def _extDer_abstDFAtom(df: abstract_differential_form_atom, coframe: abstract_coframe):
@@ -363,105 +634,39 @@ def _extDer_abstDFAtom(df: abstract_differential_form_atom, coframe: abstract_co
     given = coframe is not None
     if not given:
         coframe = _form_primary(df)
-    if coframe is None:
-        order = df.ext_deriv_order + 1 if df.ext_deriv_order else 1
-        return abstract_differential_form_atom(
-            df.coeff,
-            df.degree + 1,
-            df.label,
-            order,
-            _markers=frozenset(
-                [
-                    j
-                    for j in df._markers
-                    if (j != "holomorphic" and j != "antiholomorphic")
-                ]
-            ),
-        )
-    coeff_cf = coframe if given else _frame_coefficient_coframe(coframe, df.coeff)
-    if df.label is None and df.ext_deriv_order:
-        return extDer(df.coeff, coframe=coframe, order=df.ext_deriv_order + 1)
-    str_eqns = {
-        dfKey._seperated_form[0]: (value, dfKey._seperated_form[1])
-        for dfKey, value in coframe.structure_equations.items()
-    }
-    dfAtom, coeff = df._seperated_form
-    if dfAtom in str_eqns:
-        dfData = str_eqns[dfAtom]
-        if isinstance(coeff, (zero_form_atom, zero_form_class)):
-            new_markers = frozenset(
-                [
-                    j
-                    for j in df._markers
-                    if (j != "holomorphic" and j != "antiholomorphic")
-                ]
-            )
-            return (
-                extDer(coeff, coframe=coeff_cf)
-                * abstract_differential_form_atom(
-                    1, df.degree, df.label, df.ext_deriv_order, _markers=new_markers
-                )
-                + coeff * dfData[1] * dfData[0]
-            )
-        if coeff_cf is not None and coeff_cf.dual_frame_in_coordinates is not None and _coordinate_scalar(coeff):
-            new_markers = frozenset(
-                [
-                    j
-                    for j in df._markers
-                    if (j != "holomorphic" and j != "antiholomorphic")
-                ]
-            )
-            return (
-                extDer(coeff, coframe=coeff_cf)
-                * abstract_differential_form_atom(
-                    1, df.degree, df.label, df.ext_deriv_order, _markers=new_markers
-                )
-                + coeff * dfData[1] * dfData[0]
-            )
-        if coeff == 1 and dfData[1] == 1:
-            return dfData[0]
-        return coeff * dfData[1] * dfData[0]
-    if isinstance(df.coeff, (zero_form_atom, zero_form_class)):
-        new_markers = frozenset(
-            [j for j in df._markers if (j != "holomorphic" and j != "antiholomorphic")]
-        )
-        return extDer(df.coeff, coframe=coeff_cf) * abstract_differential_form_atom(
-            1, df.degree, df.label, df.ext_deriv_order, _markers=new_markers
-        ) + (df.coeff) * extDer(
-            abstract_differential_form_atom(
-                1, df.degree, df.label, df.ext_deriv_order, _markers=df._markers
-            ),
-            coframe=coframe,
-        )
-    if isinstance(df.coeff, expr_types()) and len(get_free_symbols((df.coeff))) > 0:
-        new_markers = frozenset(
-            [j for j in df._markers if (j != "holomorphic" and j != "antiholomorphic")]
-        )
-        if coeff_cf is not None and coeff_cf.dual_frame_in_coordinates is not None and _coordinate_scalar(df.coeff):
-            d_coeff = extDer(df.coeff, coframe=coeff_cf)
-        else:
-            d_coeff = abstract_differential_form_atom(df.coeff, 1, ext_deriv_order=1)
-        return d_coeff * abstract_differential_form_atom(
-            1, df.degree, df.label, df.ext_deriv_order, _markers=new_markers
-        ) + (df.coeff) * extDer(
-            abstract_differential_form_atom(
-                1, df.degree, df.label, df.ext_deriv_order, _markers=df._markers
-            ),
-            coframe=coframe,
-        )
+    order = df.ext_deriv_order
     if df.label is None:
-        return abstract_differential_form_atom(0, df.degree + 1)
-    if not df.ext_deriv_order and dfAtom in coframe.forms:
-        return abstract_differential_form_atom(0, df.degree + 1)
-    source = df.source_form
-    owner = coframe if source in coframe.forms else _owning_coframe(source)
-    if owner is None:
-        d_unit = _extDer_abstDFAtom(dfAtom, None)
-    else:
-        d_unit = extDer(source, coframe=owner, order=df.ext_deriv_order + 1)
-    if _scalar_is_one(coeff):
-        return d_unit
-    return coeff * d_unit
+        if coframe is not None:
+            if order:
+                return extDer(df.coeff, coframe=coframe, order=order + 1)
+            return abstract_differential_form_atom(0, df.degree + 1)
+        if not order:
+            if df.degree == 0:
+                return _scalar_differential(df.coeff)
+            return df._formal_derivative()
+        expr = df.coeff
+        if (
+            zero_form_atom._any_extD_declared
+            and isinstance(expr, zero_form_atom)
+            and not expr._has_indices()
+        ):
+            declared = _declared_scalar(expr)
+            if declared is not None:
+                return extDer(declared, order=order)
+        return df._formal_derivative()
+    if df._gen is None or not _scalar_is_one(df.coeff):
+        return df._formal_derivative()
+    if coframe is None:
+        return _declared_form_derivative(df, None)
+    if not order:
+        equations = coframe.structure_equations
+        if df in equations:
+            return equations[df]
+        if df in coframe.forms:
+            return abstract_differential_form_atom(0, df.degree + 1)
+    elif df.source_form in coframe.forms:
+        return extDer(df.source_form, coframe=coframe, order=order + 1)
+    return _declared_form_derivative(df, coframe)
 
 
 def _extDer_abstDFMonom(df, coframe):
@@ -503,7 +708,7 @@ def _extDer_abstract_DF(df, coframe):
     """
     result = abstract_differential_form([])
     for term in df.terms:
-        result += extDer(term, coframe=coframe)
+        result += _extDer_abstDFMonom(term, coframe)
     return result
 
 
@@ -541,10 +746,17 @@ def _cofrDer_zeroFormAtom(zf, cf, cfIndex):
         row = cf._potential_index.get(zf)
         if row is not None:
             return row.get(cfIndex, 0)
+    if zero_form_atom._any_extD_declared and not zf.coframe_derivatives:
+        declared = _declared_scalar(zf)
+        entries = getattr(declared, "coefficients", None)
+        if entries is not None:
+            entries = entries()
+            if all(len(key) == 1 and key[0] in cf.forms for key in entries):
+                return entries.get((cf.forms[cfIndex],), 0)
 
     family = _family_entry(zf.label)
     if family is None:
-        constant = "constant" in zf._markers
+        constant = "constant" in zf._markers or _parameter_tagged(zf.label)
         rules = zf._coframe_independants
     else:
         constant = "constant" in zf._markers or "constant" in family.get(
@@ -600,11 +812,22 @@ def _cofrDer_abstract_ZF(df, cf, cfIndex):
     """
     if isinstance(df, zero_form_class):
         df = df.base
+    if cf is _SYMBOL_DIRECTION:
+        if isinstance(df, zero_form_atom):
+            return 1 if df == cfIndex else 0
+        if _is_engine_leaf(df):
+            if isinstance(df, numbers.Number) or isinstance(cfIndex, zero_form_atom):
+                return 0
+            return _routed_diff(df, cfIndex)
     if isinstance(df, zero_form_atom):
         return _cofrDer_zeroFormAtom(df, cf, cfIndex)
     if getattr(df, "_compound", False):
         terms = [
-            ("mul", zero_form_class._from_nf(pk), _cofrDer_abstract_ZF(arg, cf, cfIndex))
+            (
+                "mul",
+                zero_form_class._from_nf(pk),
+                _cofrDer_abstract_ZF(arg, cf, cfIndex),
+            )
             for pk, arg in df.partials()
         ]
         return zero_form_class(("add", *terms)) if terms else 0
@@ -612,8 +835,12 @@ def _cofrDer_abstract_ZF(df, cf, cfIndex):
         op, *args = df
         return op_spec(op).cfd(args, cf, cfIndex)
     if _is_engine_leaf(df):
-        if cf.dual_frame_in_coordinates is not None and not isinstance(df, numbers.Number):
+        if isinstance(df, numbers.Number):
+            return 0
+        if cf.dual_frame_in_coordinates is not None:
             return _frame_apply(cf, cfIndex, df)
+        if _formal_engine_symbols():
+            return _engine_leaf_derivative(df, cf, cfIndex)
         return 0
 
     return 0  # If df is constant, return 0
@@ -663,9 +890,7 @@ def _cfd_div(args, cf, cfIndex):
 def _cfd_pow(args, cf, cfIndex):
     base, exponent = args
     dexp = (
-        0
-        if _is_engine_leaf(exponent)
-        else _cofrDer_abstract_ZF(exponent, cf, cfIndex)
+        0 if _is_engine_leaf(exponent) else _cofrDer_abstract_ZF(exponent, cf, cfIndex)
     )
     dbase = _cofrDer_abstract_ZF(base, cf, cfIndex)
     if _scalar_is_zero(dexp):
@@ -712,7 +937,9 @@ def _differential_order(expression):
     return ex_order
 
 
-def simplify_with_PDEs(expr, PDEs: dict, tryLess=False, iterations=1, with_conjugates=True):
+def simplify_with_PDEs(
+    expr, PDEs: dict, tryLess=False, iterations=1, with_conjugates=True
+):
     """
     Simplifies expressions under quasilinear PDE constraints. Given `PDEs` should be a dictionary whose key is either a sympy.Symbol or a dgcv.zeroFormAtom. For zeroFormAtom keys if their differential order is nonzero, then their corresponding key value must represent an expression whose differential order is not higher. The algorithm is optimized for the case where such key values has strictly lower order, and edge case optimizations for the genearl case will be implemented later.
     """
@@ -721,7 +948,11 @@ def simplify_with_PDEs(expr, PDEs: dict, tryLess=False, iterations=1, with_conju
     if iterations > 1:
         return simplify_with_PDEs(
             simplify_with_PDEs(
-                expr, PDEs, tryLess=tryLess, iterations=iterations - 1, with_conjugates=False
+                expr,
+                PDEs,
+                tryLess=tryLess,
+                iterations=iterations - 1,
+                with_conjugates=False,
             ),
             PDEs,
             tryLess=tryLess,
@@ -760,7 +991,9 @@ def simplify_with_PDEs(expr, PDEs: dict, tryLess=False, iterations=1, with_conju
 
     def _custom_subs(elem):
         if hasattr(elem, "_subs_dgcv"):
-            return elem._subs_dgcv(PDEs, with_diff_corollaries=True, with_conjugates=False)
+            return elem._subs_dgcv(
+                PDEs, with_diff_corollaries=True, with_conjugates=False
+            )
         elif hasattr(elem, "subs"):
             return elem.subs(standardEQs)
         else:
@@ -943,7 +1176,11 @@ def _conjugate_closure(rules, escape=None):
             out[conjugated] = _routed_conjugate(value)
         return out
     if isinstance(rules, (list, tuple, set, frozenset)):
-        items = sorted(rules, key=str) if isinstance(rules, (set, frozenset)) else list(rules)
+        items = (
+            sorted(rules, key=str)
+            if isinstance(rules, (set, frozenset))
+            else list(rules)
+        )
         out = list(items)
         for key in items:
             conjugated = _conjugate_key(key)
@@ -996,9 +1233,16 @@ def derivative_atoms(exprs, of=None, order=None):
         if sources is None:
             return orders is not None or k > 0
         for source in sources:
-            if isinstance(source, zero_form_class) and isinstance(source.base, zero_form_atom):
+            if isinstance(source, zero_form_class) and isinstance(
+                source.base, zero_form_atom
+            ):
                 source = source.base
-            if not isinstance(source, zero_form_atom) or not source.is_primitive(atom):
+            if not isinstance(source, zero_form_atom):
+                name = _engine_symbol_name(source)
+                if name is None:
+                    continue
+                source = zero_form_atom(name)
+            if not source.is_primitive(atom):
                 continue
             if orders is not None or k > source.differential_order:
                 return True

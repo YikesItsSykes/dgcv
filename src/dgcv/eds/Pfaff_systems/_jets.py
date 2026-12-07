@@ -55,7 +55,6 @@ from ..pde._systems import (
     _directions,
     _equation_list,
     pde_system,
-    pde_system_data,
 )
 from ._chart import _restrict_forms, _warn_on_divisors
 from ._coordinates import (
@@ -68,6 +67,7 @@ from ._pfaff import PfaffSystem
 from ._util import _free, _zero_test
 
 _passkey = retrieve_passkey()
+_default_labels = tuple("xup")
 _CONVERSIONS = ("holToReal", "symToReal", "realToSym", "realToHol", "symToHol")
 _STEM_NAMES = ("independent-variable", "dependent-variable", "derivative")
 
@@ -227,15 +227,47 @@ class jetSpace(dgcv_class):
     def __init__(
         self,
         n,
-        m,
-        k,
-        labels=("x", "u", "p"),
+        m=None,
+        k=None,
+        labels=_default_labels,
         coordinates=None,
         conjugates=None,
         holomorphic=False,
         _objects=None,
         _minted=None,
+        *,
+        dependent=None,
+        parameters=None,
+        coframe=None,
+        order=None,
     ):
+        if not isinstance(n, numbers.Integral):
+            if (
+                m is not None
+                or k is not None
+                or coordinates is not None
+                or conjugates is not None
+                or holomorphic
+            ):
+                raise TypeError(
+                    "a jet space built from equations takes `labels=`, `dependent=`, `parameters=`, "
+                    "`coframe=` and `order=` only"
+                )
+            data = _pde_data(n, dependent, parameters, coframe)
+            k = _jet_order(data, order)
+            layout = _pde_coordinates(data, None if labels is _default_labels else labels, k)
+            _init_from_data(self, data, k, layout, {name: symbol(name) for name in layout[1]}, False)
+            return
+        if order is not None:
+            raise TypeError("`order` belongs to a jet space built from equations; here it is `k`")
+        if dependent is not None or parameters is not None or coframe is not None:
+            raise TypeError(
+                "`dependent`, `parameters` and `coframe` belong to a jet space built from equations"
+            )
+        if m is None or k is None:
+            raise TypeError("`jetSpace(n, m, k)` needs the three sizes")
+        if labels is _default_labels:
+            labels = ("x", "u", "p")
         if conjugates is not None and coordinates is None:
             raise TypeError("`conjugates` describes the symbols of `coordinates`; pass both")
         n, m, k, stems = _checked_sizes(n, m, k, labels, holomorphic, coordinates)
@@ -315,10 +347,16 @@ class jetSpace(dgcv_class):
     def from_equations(
         cls, equations, *, dependent=None, parameters=None, coframe=None, labels=None, order=None
     ):
-        data = _pde_data(equations, dependent, parameters, coframe)
-        k = _jet_order(data, order)
-        layout = _pde_coordinates(data, labels, k)
-        return _space_from_data(data, k, layout, {name: symbol(name) for name in layout[1]}, False)
+        if isinstance(equations, numbers.Integral):
+            raise TypeError("`from_equations` takes equations or a `pde_system_data` record")
+        return jetSpace(
+            equations,
+            labels=labels,
+            dependent=dependent,
+            parameters=parameters,
+            coframe=coframe,
+            order=order,
+        )
 
     def _plus(self, sigma, j):
         return tuple(sorted(sigma + (j,)))
@@ -419,6 +457,7 @@ class jetSpace(dgcv_class):
         )
         system.defining_equations = tuple(equations)
         system._independent_variables = tuple(self.x)
+        system._functions_cache = None
         return system
 
     @staticmethod
@@ -614,10 +653,6 @@ class jetSpace(dgcv_class):
 
 
 def _pde_data(equations, dependent, parameters, coframe):
-    if isinstance(equations, pde_system_data):
-        if dependent is not None or parameters is not None or coframe is not None:
-            raise TypeError("a `pde_system_data` record already fixes the unknowns, parameters and coframe")
-        return equations
     return pde_system(equations, dependent=dependent, parameters=parameters, coframe=coframe)
 
 
@@ -796,11 +831,18 @@ def _jet_coordinates(slots, names, minted):
 
 
 def _space_from_data(data, k, layout, symbols, registered):
+    space = jetSpace.__new__(jetSpace)
+    _init_from_data(space, data, k, layout, symbols, registered)
+    return space
+
+
+def _init_from_data(space, data, k, layout, symbols, registered):
     slots, names, direction_atoms, name_map, _, _ = layout
     parameter_symbols = {atom: symbol(atom.label) for atom in data.parameters}
     conjugates = _conjugate_symbols(name_map, symbols) | _parameter_map(data, parameter_symbols)
     n, m, _ = data.signature
-    space = jetSpace(
+    jetSpace.__init__(
+        space,
         n,
         m,
         k,
@@ -812,7 +854,6 @@ def _space_from_data(data, k, layout, symbols, registered):
         _minted=None if registered else tuple(symbols.values()),
     )
     _attach_pde(space, data, direction_atoms, parameter_symbols)
-    return space
 
 
 def _claim_label(label):

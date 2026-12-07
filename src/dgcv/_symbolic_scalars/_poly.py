@@ -22,6 +22,7 @@ K_RADICAL = 256
 K_FUNCTION = 512
 K_MOVES = 1024
 K_POWER = 2048
+K_INTEGRAL = 4096
 _gen_ids = {I: I_GEN}
 _gen_leaves = [I]
 GEN_KIND = [K_IMAGINARY]

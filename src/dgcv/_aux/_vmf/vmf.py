@@ -33,6 +33,8 @@ SPDX-License-Identifier: Apache-2.0
 # -----------------------------------------------------------------------------
 from __future__ import annotations
 
+import keyword
+import sys
 import uuid
 from collections.abc import Iterable, Sequence
 
@@ -840,6 +842,8 @@ def vmf_lookup(
 
         if branch == "standard_variable_systems":
             out = {"type": "coordinate", "sub_type": "standard"}
+            if _parameter_tagged(obj):
+                out["parameter"] = True
             if path:
                 out["path"] = ("standard_variable_systems", system_label)
             if relatives:
@@ -859,6 +863,8 @@ def vmf_lookup(
 
         if branch == "complex_variable_systems":
             out = {"type": "coordinate", "sub_type": "complex"}
+            if _parameter_tagged(obj):
+                out["parameter"] = True
             if path:
                 out["path"] = ("complex_variable_systems", system_label)
             if relatives:
@@ -1038,13 +1044,14 @@ def vmf_lookup(
         out["sub_type"] = "standard"
 
         sys = _sys_std(system_label)
+        data = sys.get("variable_relatives", {}).get(label) or {}
+        if data.get("parameter") is True:
+            out["parameter"] = True
 
         if system_index:
-            data = sys.get("variable_relatives", {}).get(label, {})
             out["system_index"] = data.get("system_index")
 
         if differential_system and sys.get("differential_system", False):
-            data = sys.get("variable_relatives", {}).get(label, {})
             out["differential_system"] = {
                 "vf": data.get("VFClass", None),
                 "df": data.get("DFClass", None),
@@ -1080,6 +1087,8 @@ def vmf_lookup(
     sys = _sys_cplx(system_label)
     var_rel = sys.get("variable_relatives", {})
     data = var_rel.get(label, {})
+    if data.get("parameter") is True:
+        out["parameter"] = True
 
     if system_index:
         out["system_index"] = data.get("system_index")
@@ -1114,6 +1123,41 @@ def vmf_lookup(
             }
 
     return out
+
+
+def _parameter_tagged(label):
+    registry = get_variable_registry()
+    entry = registry.get("paths", {}).get(label)
+    p = entry.get("path") if isinstance(entry, dict) else None
+    if not isinstance(p, tuple) or len(p) < 2:
+        return False
+    if p[0] not in ("standard_variable_systems", "complex_variable_systems"):
+        return False
+    data = registry.get(p[0], {}).get(p[1], {}).get("variable_relatives", {}).get(label)
+    return isinstance(data, dict) and data.get("parameter") is True
+
+
+def is_parameter(obj) -> bool:
+    if isinstance(obj, str):
+        return _parameter_tagged(obj)
+    from ._safeguards import get_dgcv_category
+
+    if get_dgcv_category(obj) == "abstract_ZF":
+        symbols = obj.free_symbols
+        if len(symbols) != 1:
+            return False
+        leaf = next(iter(symbols))
+        if not obj == leaf:
+            return False
+        obj = leaf
+    if getattr(obj, "is_parameter", False) is True:
+        return True
+    label = getattr(obj, "label", None)
+    if not isinstance(label, str):
+        if not is_atomic(obj):
+            return False
+        label = str(obj)
+    return _parameter_tagged(label)
 
 
 # -----------------------------------------------------------------------------
@@ -2435,36 +2479,59 @@ def value_to_label_fixed(value, length):
     return "".join(reversed(chars))
 
 
-def first_available_label():
-    keys = get_variable_registry().get("_labels", {}).keys()
-    existing_by_len = {}
-    n = 0
-    for k in keys:
-        if not k:
-            continue
-        L = len(k)
-        existing_by_len.setdefault(L, []).append(k)
-        n += 1
-
-    L = 1
+def _latin_labels():
+    length = 1
     while True:
-        total = 26**L
-        present_list = existing_by_len.get(L, [])
-        if len(present_list) < total:
-            seen = bytearray(
-                total
-                if total <= (len(present_list) + 1) * 4
-                else (len(present_list) + 1)
-            )
-            if len(seen) == total:
-                for s in present_list:
-                    seen[label_to_value_fixed(s)] = 1
-                for i, b in enumerate(seen):
-                    if not b:
-                        return value_to_label_fixed(i, L)
-            else:
-                present_vals = {label_to_value_fixed(s) for s in present_list}
-                for i in range(total):
-                    if i not in present_vals:
-                        return value_to_label_fixed(i, L)
-        L += 1
+        for value in range(26**length):
+            yield value_to_label_fixed(value, length)
+        length += 1
+
+
+def _taken_labels(extra=()):
+    vr = get_variable_registry()
+    taken = set(working_namespace().keys())
+    labels_index = vr.get("_labels", {})
+    taken.update(labels_index.keys())
+    for meta in labels_index.values():
+        children = meta.get("children", set())
+        if isinstance(children, (set, list, tuple)):
+            taken.update(children)
+    protected_vr = vr.get("protected_variables", set())
+    if isinstance(protected_vr, (set, list, tuple)):
+        taken.update(protected_vr)
+    if isinstance(extra, str):
+        taken.add(extra)
+    else:
+        taken.update(name for name in extra or () if isinstance(name, str))
+    return taken
+
+
+def _stems_in_use(taken):
+    prefix = get_dgcv_settings_registry().get("conjugation_prefix", "BAR")
+    stems = set()
+    for name in taken:
+        if not isinstance(name, str):
+            continue
+        if prefix and name.startswith(prefix):
+            name = name[len(prefix) :]
+        stems.add(name)
+        for cut in range(1, len(name)):
+            if name[cut].isdigit() or name[cut] == "_":
+                stems.add(name[:cut])
+    return stems
+
+
+def _reserved_labels():
+    from ._safeguards import protected_caller_globals
+
+    exported = getattr(sys.modules.get("dgcv"), "__all__", ())
+    return set(keyword.kwlist) | set(exported) | protected_caller_globals()
+
+
+def _unavailable_stems(taken=()):
+    return _stems_in_use(_taken_labels(taken)) | _reserved_labels()
+
+
+def first_available_label():
+    unavailable = _unavailable_stems()
+    return next(label for label in _latin_labels() if label not in unavailable)

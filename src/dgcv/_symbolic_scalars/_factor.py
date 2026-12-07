@@ -147,6 +147,49 @@ def _binomial_split(poly):
     return None
 
 
+def _coefficients_in(poly, g):
+    coefficients = {}
+    for m, v in poly.items():
+        e = 0
+        rest = []
+        for h, k in m:
+            if h == g:
+                e = k
+            else:
+                rest.append((h, k))
+
+        coefficients.setdefault(e, {})[tuple(rest)] = v
+
+    return list(coefficients.values())
+
+
+def _content_split(poly, gens):
+    for g in gens:
+        coefficients = _coefficients_in(poly, g)
+        if len(coefficients) < 2:
+            continue
+        common = min(coefficients, key=len)
+        for c in coefficients:
+            if _poly.p_is_const(common):
+                break
+            if c is common:
+                continue
+            common, complete = _poly.p_gcd(common, c)
+            if not complete:
+                common = {(): 1}
+
+        if _poly.p_is_const(common):
+            continue
+        quotient = _poly.p_div_exact(poly, common)
+        if quotient is None:
+            continue
+        return _content_split(_prim(common)[0], gens) + _content_split(
+            _prim(quotient)[0], gens
+        )
+
+    return [poly]
+
+
 def _split_factors(p, gens):
     parts = _squarefree_decomposition(p, gens)
     if parts is not None:
@@ -156,13 +199,18 @@ def _split_factors(p, gens):
         return [(p, 1)]
     factors = []
     for sqf, mult in parts:
-        pieces = [sqf]
-        if len(gens) == 1 and not _poly._holds_i(sqf):
-            pieces = [f for f, _ in _univariate_split(sqf, gens[0])]
-        else:
+        if _poly._holds_i(sqf):
             split = _binomial_split(sqf)
-            if split is not None:
-                pieces = [f for f, _ in split]
+            pieces = [sqf] if split is None else [f for f, _ in split]
+        else:
+            pieces = []
+            for part in _content_split(sqf, gens) if len(gens) > 1 else [sqf]:
+                own = sorted(_poly.p_gens(part))
+                if len(own) == 1:
+                    pieces += [f for f, _ in _univariate_split(part, own[0])]
+                    continue
+                split = _binomial_split(part)
+                pieces += [part] if split is None else [f for f, _ in split]
 
         for piece in pieces:
             piece, _ = _prim(piece)

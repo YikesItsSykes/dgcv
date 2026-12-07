@@ -17,6 +17,7 @@ from .._aux._backends._engine import (
 from .._aux._backends._groebner import _compute as _groebner_compute
 from .._aux._backends._types_and_constants import to_active_engine
 from .._aux._utilities._config import get_dgcv_settings_registry
+from .._aux._utilities._in_development import in_development
 from ..core.solvers._solution_shapes import _sage_solve_to_dicts
 from ..eds._atoms import zero_form_atom
 from ..eds._constants import PI, E, NamedConstant
@@ -24,7 +25,7 @@ from ..eds._zero_forms import _nf_of, zero_form_class
 from . import _poly
 from ._foreign import from_sage_rf, from_sympy_rf
 from ._functions import ElementaryFunction, FunctionAtom, Power, Radical
-from ._normal_form import _not_finite, nf_from_base
+from ._normal_form import RF, _not_finite, nf_from_base, rf_number
 
 
 class SecondaryUnavailable(NotImplementedError):
@@ -37,6 +38,7 @@ class SecondaryBudgetExpired(Exception):
 
 _QUALITY_FEATURES = frozenset({"simplify", "factor"})
 _SHORTEST_TIMER = 1e-6
+_DUST = 1e-13
 
 
 def quality_budget(kind):
@@ -480,8 +482,40 @@ def with_secondary(exprs, fn, feature, lift=True, kind=None):
         ) from None
 
 
+def _holds_decimal(expr):
+    if isinstance(expr, numbers.Number):
+        return isinstance(expr, (float, complex))
+    rf = _nf_of(to_active_engine(expr))
+    return _poly.p_has_float(rf.num) or _poly.p_has_float(rf.den)
+
+
+def _evaluated_by_sage(mod, value):
+    try:
+        out = mod.SR(value)._convert({"parent": mod.RDF})
+    except (TypeError, ValueError, AttributeError, NotImplementedError):
+        return value
+    try:
+        number = complex(out)
+    except (TypeError, ValueError):
+        return out
+    size = max(abs(number.real), abs(number.imag))
+    if abs(number.imag) <= _DUST * size:
+        return number.real
+    if abs(number.real) <= _DUST * size:
+        return complex(0.0, number.imag)
+    return number
+
+
+def _complex_value(value):
+    if not isinstance(value, complex):
+        return value
+    unit = RF(_poly.p_gen(_poly.I_GEN))
+    return zero_form_class._from_nf(rf_number(value.real) + rf_number(value.imag) * unit)
+
+
 def solve_with_secondary(eqns, vars_):
     n_eqns = len(eqns)
+    decimal = []
 
     def fn(mod, lowered, bridge):
         eqs = list(lowered[:n_eqns])
@@ -490,12 +524,25 @@ def solve_with_secondary(eqns, vars_):
             return mod.solve(eqs, vs, dict=True)
         if len(eqs) == 1 and len(vs) > 1:
             eqs = eqs * 2
-        return _sage_solution_dicts(mod.solve(eqs, vs), vs)
+        found = _sage_solution_dicts(mod.solve(eqs, vs), vs)
+        if any(_holds_decimal(e) for e in eqns):
+            decimal.append(True)
+            found = [{v: _evaluated_by_sage(mod, value) for v, value in point.items()} for point in found]
+        return found
 
-    return with_secondary(list(eqns) + list(vars_), fn, feature="solve")
+    out = with_secondary(list(eqns) + list(vars_), fn, feature="solve")
+    if decimal:
+        out = [{v: _complex_value(value) for v, value in point.items()} for point in out]
+    return out
 
 
 def groebner_with_secondary(eqns, gens, order):
+    if secondary_kind() is None:
+        return in_development(
+            "groebner_bases",
+            "Computing Gröbner bases with dgcv's builtin engine",
+            "Install sympy or sage to compute this basis.",
+        )(eqns, gens, order)
     n_eqns = len(eqns)
 
     def fn(mod, lowered, bridge):

@@ -113,7 +113,13 @@ class _symbol_prolongation:
                 return self
             return
         has_parameters = len(self._parameters) > 0
-        track_singularities = has_parameters and surface_singularities is not False
+        if surface_singularities is None:
+            auto = get_dgcv_settings_registry().get(
+                "surface_singularities_automatically", True
+            )
+            track_singularities = has_parameters and auto is not False
+        else:
+            track_singularities = has_parameters and surface_singularities is not False
         if simplify_singularities is None:
             simplify_pivots = track_singularities
             simplify_ideals = get_dgcv_settings_registry().get(

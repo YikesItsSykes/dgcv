@@ -45,7 +45,9 @@ class _matrix_engine:
         if kind is None:
             kind = engine_kind()
         if kind == "builtin":
-            _rows, roots = engine_capability("eigen_data")(self)
+            rows, roots = engine_capability("eigen_data")(self)
+            if rows is None:
+                raise _builtin_unsupported_matrix("eigenvalues")
             return {_fold(r): m for r, m in roots.items()}
         M = self._to_engine_matrix(kind=kind)
 

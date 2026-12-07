@@ -48,7 +48,12 @@ from .._aux.printing.printing._eds import bar_label_latex
 from ..core.base import dgcv_class
 from ..core.dgcv_core.spaces.spaces import _vs_card
 from ..core.tensors import tensorProduct
-from ._atoms import _custom_conj, _zero_obstruction, zero_form_atom
+from ._atoms import (
+    _constant_symbol_names,
+    _custom_conj,
+    _zero_obstruction,
+    zero_form_atom,
+)
 from ._forms import (
     _coefficient_mapped,
     _form_from_entries,
@@ -72,6 +77,7 @@ def _is_vector(obj):
 def _constant_symbol(name):
     if engine_kind() == "builtin":
         return zero_form_atom(str(name), _markers=frozenset({"constant", "engine_symbol"}))
+    _constant_symbol_names.add(str(name))
     return _disposable_symbol(name)
 
 

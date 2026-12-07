@@ -56,6 +56,7 @@ _RESULT_SETTINGS = (
     "use_rank_basis_extraction",
     "preferred_variable_format",
     "simplify_singularity_ideals_by_default",
+    "surface_singularities_automatically",
     "use_numeric_methods",
     "version_specific_defaults",
 )

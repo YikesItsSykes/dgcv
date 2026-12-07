@@ -28,7 +28,15 @@ from .._utilities._config import (
     get_variable_registry,
     working_namespace,
 )
-from .vmf import clearVar, vmf_lookup
+from .vmf import (
+    _latin_labels,
+    _reserved_labels,
+    _stems_in_use,
+    _taken_labels,
+    _unavailable_stems,
+    clearVar,
+    vmf_lookup,
+)
 
 _passkey = "".join(random.choices(string.ascii_letters + string.digits, k=16))
 public_key = "".join(random.choices(string.ascii_letters + string.digits, k=8))
@@ -446,28 +454,7 @@ def unique_label(
     """
     base = validate_label(label, remove_guardrails=remove_guardrails)
 
-    vr = get_variable_registry()
-    taken = set()
-
-    taken.update(working_namespace().keys())
-
-    labels_index = vr.get("_labels", {})
-    taken.update(labels_index.keys())
-    for meta in labels_index.values():
-        children = meta.get("children", set())
-        if isinstance(children, (set, list, tuple)):
-            taken.update(children)
-
-    protected_vr = vr.get("protected_variables", set())
-    if isinstance(protected_vr, (set, list, tuple)):
-        taken.update(protected_vr)
-    if protected:
-        if isinstance(protected, str):
-            taken.add(protected)
-        else:
-            for name in protected:
-                if isinstance(name, str):
-                    taken.add(name)
+    taken = _taken_labels(protected)
 
     def _augment_tex_label(tl: str, version_number: int) -> str:
         suffix = f"_{{\\operatorname{{{tex_v_prefix}}}{version_number}}}"
@@ -497,3 +484,77 @@ def unique_label(
                 return candidate
             return candidate, _augment_tex_label(tex_label, n)
         n += 1
+
+
+_GREEK_LOWERCASE = (
+    "alpha",
+    "beta",
+    "gamma",
+    "delta",
+    "epsilon",
+    "zeta",
+    "eta",
+    "theta",
+    "iota",
+    "kappa",
+    "lam",
+    "mu",
+    "nu",
+    "xi",
+    "pi",
+    "rho",
+    "sigma",
+    "tau",
+    "upsilon",
+    "phi",
+    "chi",
+    "psi",
+    "omega",
+)
+_GREEK_UPPERCASE = (
+    "Gamma",
+    "Delta",
+    "Theta",
+    "Lam",
+    "Xi",
+    "Pi",
+    "Sigma",
+    "Upsilon",
+    "Phi",
+    "Psi",
+    "Omega",
+)
+
+
+def _fallback_stems(last_preference):
+    start = 0
+    if isinstance(last_preference, str) and last_preference.lower() in _GREEK_LOWERCASE:
+        start = _GREEK_LOWERCASE.index(last_preference.lower()) + 1
+    yield from _GREEK_LOWERCASE[start:]
+    yield from _GREEK_LOWERCASE[:start]
+    yield from _GREEK_UPPERCASE
+    yield from _latin_labels()
+
+
+def available_labels(*requests, taken=(), consult_vmf=True):
+    requests = [(r,) if isinstance(r, str) else tuple(r) for r in requests]
+    if consult_vmf:
+        unavailable = _unavailable_stems(taken)
+    else:
+        names = [taken] if isinstance(taken, str) else taken
+        unavailable = _stems_in_use(names) | _reserved_labels()
+    listed = {stem for request in requests for stem in request}
+    chosen = [None] * len(requests)
+    for index, request in enumerate(requests):
+        chosen[index] = next(
+            (stem for stem in request if stem not in unavailable and stem not in chosen),
+            None,
+        )
+    for index, request in enumerate(requests):
+        if chosen[index] is None:
+            chosen[index] = next(
+                stem
+                for stem in _fallback_stems(request[-1] if request else None)
+                if stem not in unavailable and stem not in listed and stem not in chosen
+            )
+    return tuple(chosen)

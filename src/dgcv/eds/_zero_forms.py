@@ -62,6 +62,7 @@ from .._aux._backends._types_and_constants import (
 )
 from .._aux._utilities._config import dgcv_warning
 from .._aux._vmf._safeguards import query_dgcv_categories, retrieve_passkey
+from .._aux.printing.printing._string_processing import coeff_needs_parens_plain
 from ..core.base import dgcv_class
 from . import _constants
 from ._atoms import (
@@ -862,7 +863,10 @@ class zero_form_class(dgcv_class):
                         with_diff_corollaries=with_diff_corollaries,
                         with_conjugates=False,
                     )
-                    if isinstance(newArg, abstract_differential_form_atom):
+                    if isinstance(
+                        newArg,
+                        (abstract_differential_form_atom, abstract_differential_form_monomial),
+                    ):
                         if newArg.degree == 0:
                             newArg = newArg.coeff
                         else:
@@ -1486,9 +1490,11 @@ def _as_leaf(x):
 
 def _zf_coeff_str(coeff, rendered):
     base = getattr(coeff, "base", None)
-    if not (isinstance(base, tuple) and len(base) > 0 and base[0] == "add"):
-        return rendered
-    return f"({rendered})"
+    if isinstance(base, tuple) and len(base) > 0 and base[0] == "add":
+        return f"({rendered})"
+    if coeff_needs_parens_plain(rendered):
+        return f"({rendered})"
+    return rendered
 
 
 def _lower_zf_base(base, bridge):

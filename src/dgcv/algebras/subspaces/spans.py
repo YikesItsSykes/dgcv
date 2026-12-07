@@ -33,7 +33,9 @@ def subalgebra(
     from ..subspaces.subalgebras import subalgebra_class
 
     if surface_singularities is None and target_alg._parameters:
-        surface_singularities = True
+        surface_singularities = get_dgcv_settings_registry().get(
+            "surface_singularities_automatically", True
+        )
 
     if simplify_products_by_default is None:
         simplify_products_by_default = target_alg.simplify_products_by_default
@@ -258,7 +260,9 @@ def is_subspace_subalgebra(
     surface_singularities=None,
 ):
     if surface_singularities is None and target_alg._parameters:
-        surface_singularities = True
+        surface_singularities = get_dgcv_settings_registry().get(
+            "surface_singularities_automatically", True
+        )
     filtered_elem = target_alg.filter_independent_elements(
         elements, surface_singularities=surface_singularities
     )

@@ -360,6 +360,17 @@ def _resolve_subs_keys(expr, subs_data):
     return {atoms.get(k, k) if isinstance(k, str) else k: v for k, v in items()}
 
 
+def _rules_overlap(subs_data):
+    if getattr(subs_data, "items", None) is None:
+        return False
+    targets = set()
+    for key in subs_data:
+        targets |= set(get_free_symbols(key)) or {key}
+    return any(
+        not targets.isdisjoint(get_free_symbols(value)) for value in subs_data.values()
+    )
+
+
 def subs(expr, subs_data, **kwargs):
     expr = to_active_engine(expr)
     if not subs_data:
@@ -368,9 +379,30 @@ def subs(expr, subs_data, **kwargs):
     if f is None:
         return expr
     subs_data = _resolve_subs_keys(expr, subs_data)
+    rules = engine_capability("function_rules")
+    if rules is not None and getattr(subs_data, "items", None) is not None:
+        heads = {
+            key: value
+            for key, value in subs_data.items()
+            if getattr(key, "_dgcv_category", None) == "function"
+            and callable(value)
+            and not is_builtin_scalar(value)
+        }
+        if heads:
+            rest = {k: v for k, v in subs_data.items() if k not in heads}
+            image = rules(expr, heads, rest)
+            if image is not None:
+                return image
+    if (
+        len(subs_data) > 1
+        and "simultaneous" not in kwargs
+        and engine_kind() == "sympy"
+        and _rules_overlap(subs_data)
+    ):
+        kwargs = dict(kwargs, simultaneous=True)
     try:
         return f(subs_data, **kwargs)
-    except Exception:
+    except TypeError:
         return f(subs_data)
 
 

@@ -355,6 +355,10 @@ class pde_system_data(_Report):
 
 
 def pde_system(equations, *, dependent=None, parameters=None, coframe=None):
+    if isinstance(equations, pde_system_data):
+        if dependent is not None or parameters is not None or coframe is not None:
+            raise TypeError("a `pde_system_data` record already fixes the unknowns, parameters and coframe")
+        return equations
     equations = _equation_list(equations)
     found = set()
     _atoms_in(equations, found)

@@ -46,7 +46,7 @@ def makeZeroForm(
 
 
 def _prep_symb_set_for_ext_der(
-    symbols, use_for_zero_form=False, full_dict=False, prefer=None
+    symbols, use_for_zero_form=False, full_dict=False, prefer=None, skip_parameters=False
 ):
     registry: Dict[Any, Any] = {}
     seen = set()
@@ -60,10 +60,15 @@ def _prep_symb_set_for_ext_der(
         )
         if atom_data.get("type") != "coordinate":
             if atom_data.get("type") == "unregistered" and is_atomic(atom):
+                if skip_parameters and getattr(atom, "is_parameter", False) is True:
+                    continue
                 if None in registry:
                     registry[None][atom] = atom
                 else:
                     registry[None] = {atom: atom}
+            continue
+
+        if skip_parameters and atom_data.get("parameter") is True:
             continue
 
         path = atom_data.get("path")
@@ -132,7 +137,7 @@ def exteriorDerivative(
     exprVars = get_free_symbols(form)
     if exprVars:
         params = set(getattr(form, "parameters", None) or ())
-        if parameters:
+        if parameters is not None:
             params |= set(parameters)
         if params:
             exprVars = set(exprVars) - params
@@ -142,7 +147,9 @@ def exteriorDerivative(
     fmt = getattr(form, "_validated_format", None)
     prefer = fmt if fmt in {"real", "complex"} else None
 
-    relevant_vars = _prep_symb_set_for_ext_der(exprVars, prefer=prefer)
+    relevant_vars = _prep_symb_set_for_ext_der(
+        exprVars, prefer=prefer, skip_parameters=parameters is None
+    )
     accumulation = 0
     for key, system in relevant_vars.items():
         if key is None:

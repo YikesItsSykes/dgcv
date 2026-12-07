@@ -78,6 +78,7 @@ class _point_values(dict):
         self.coordinates = dict(coordinates)
         self.partials = dict(partials or {})
         self.given = dict(given or {})
+        self.parameters = {}
         self.key = frozenset(self.coordinates.items()) | frozenset(self.given.items())
 
 
@@ -93,6 +94,9 @@ def _at_point(value, at):
     partials = getattr(at, "partials", None)
     if partials:
         value = _subs(value, partials)
+    parameters = getattr(at, "parameters", None)
+    if parameters:
+        value = _subs(value, parameters)
     return value
 
 

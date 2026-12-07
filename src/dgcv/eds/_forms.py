@@ -18,7 +18,10 @@ Licensed under the Apache License, Version 2.0
 SPDX-License-Identifier: Apache-2.0
 """
 
+import itertools
 import numbers
+import os
+import weakref
 
 from .._aux._backends._cls_coercion import register_legacy_sympy_class
 from .._aux._backends._display import latex as _routed_latex
@@ -30,6 +33,7 @@ from .._aux._backends._symbolic_router import (
     get_free_symbols,
     scalars_equal,
 )
+from .._aux._backends._symbolic_router import ratio as _routed_ratio
 from .._aux._backends._symbolic_router import simplify as _routed_simplify
 from .._aux._backends._types_and_constants import (
     OP_ADD,
@@ -42,6 +46,7 @@ from .._aux._backends._types_and_constants import (
 )
 from .._aux._utilities._config import dgcv_warning, get_variable_registry
 from .._aux._vmf._safeguards import (
+    creator_label_check_enabled,
     get_dgcv_category,
     query_dgcv_categories,
     retrieve_passkey,
@@ -53,6 +58,7 @@ from .._aux.printing.printing._eds import (
     ext_der_repr,
     ext_der_str,
 )
+from .._aux.printing.printing._string_processing import coeff_needs_parens_latex
 from ..core.base import dgcv_class
 from ..core.combinatorics.combinatorics import weightedPermSign
 from ..core.tensors import tensorProduct
@@ -139,13 +145,13 @@ def _unit_sign(coeff):
 
 def _check_wedge_forms(forms):
     for form in forms:
+        if _is_scaled_form(form):
+            raise ValueError(
+                f"`coefficient` expects unit basis forms; received the scaled form {form}"
+            )
         if not isinstance(form, abstract_differential_form_atom) or form.degree == 0:
             raise TypeError(
                 "`coefficient` expects basis form atoms of positive degree as its arguments"
-            )
-        if form.label is not None and not _scalar_is_one(form.coeff):
-            raise ValueError(
-                f"`coefficient` expects unit basis forms; received the scaled form {form}"
             )
 
 
@@ -157,7 +163,49 @@ def _check_modulo_forms(forms):
             or not _scalar_is_one(form.coeff)
             or form.primary_coframe is None
         ):
-            raise TypeError(f"`modulo` expects unit 1-forms of a coframe; received {form!r}")
+            raise TypeError(
+                f"`modulo` expects unit 1-forms of a coframe; received {form!r}"
+            )
+
+
+def _is_parenthesized(text):
+    if not (text.startswith("(") and text.endswith(")")):
+        return False
+    depth = 0
+    for place, char in enumerate(text):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return place == len(text) - 1
+    return False
+
+
+def _scaled_form_latex(coeff, unit):
+    body = unit._latex()
+    if isinstance(coeff, (zero_form_atom, zero_form_class)):
+        coeff_latex = _routed_latex(coeff)
+        if coeff_needs_parens_latex(coeff_latex):
+            coeff_latex = f"\\left({coeff_latex}\\right)"
+        return f"{coeff_latex}{body}"
+    coeff = as_engine_scalar(coeff)
+    if _scalar_is_one(coeff):
+        return body
+    if _scalar_is_minus_one(coeff):
+        return f"-{body}"
+    coeff_latex = _routed_latex(coeff)
+    if op_expr(coeff) == OP_ADD:
+        coeff_latex = f"\\left({coeff_latex}\\right)"
+    return f"{coeff_latex}{body}"
+
+
+def _is_scaled_form(obj):
+    return isinstance(obj, abstract_differential_form_monomial) and obj._lone
+
+
+def _is_single_form(obj):
+    return isinstance(obj, abstract_differential_form_atom) or _is_scaled_form(obj)
 
 
 def _wedge_coefficient(forms, tail, scalar):
@@ -193,6 +241,157 @@ def _bare_scalar(value):
     return base if isinstance(base, zero_form_atom) else value
 
 
+def _exact_quotient(x, y):
+    if isinstance(x, (zero_form_atom, zero_form_class)) or isinstance(
+        y, (zero_form_atom, zero_form_class)
+    ):
+        return x / y
+    return _routed_ratio(x, y)
+
+
+def _repeats_odd_factor(factors):
+    if len(factors) == len(set(factors)):
+        return False
+    seen = set()
+    for factor in factors:
+        if factor in seen:
+            if factor.degree % 2:
+                return True
+        else:
+            seen.add(factor)
+    return False
+
+
+def _is_formal_atom(factor):
+    return factor.label is None and factor.ext_deriv_order and factor.degree
+
+
+def _wedge_place(factor):
+    generator = factor._gen
+    if generator is not None:
+        return (factor.degree, barSortedStr(factor.label), generator._order, "")
+    text = str(factor.coeff) if _is_formal_atom(factor) else ""
+    return (factor.degree, barSortedStr(None), 0, text)
+
+
+def _factor_ids(factors):
+    return tuple(
+        "<Coeff>"
+        if place == 0 and factor.label is None
+        else (
+            factor._term_id
+            if factor._gen is not None
+            else (factor if _is_formal_atom(factor) else "<None>")
+        )
+        for place, factor in enumerate(factors)
+    )
+
+
+def _extDer_target(form):
+    if isinstance(form, zero_form_class):
+        form = _bare_scalar(form)
+    if isinstance(form, zero_form_atom):
+        if not form._has_indices():
+            return form
+    else:
+        if isinstance(form, abstract_differential_form) and len(form.terms) == 1:
+            form = form.terms[0]
+        if _is_scaled_form(form) and _scalar_is_one(form.factors_sorted[0].coeff):
+            form = form.factors_sorted[1]
+        if (
+            isinstance(form, abstract_differential_form_atom)
+            and form._gen is not None
+            and _scalar_is_one(form.coeff)
+        ):
+            return form
+    raise TypeError(
+        f"the exterior derivative is declared for dgcv differential form atoms: received {form}"
+    )
+
+
+def _extDer_value(value):
+    if value is None or isinstance(
+        value,
+        (
+            abstract_differential_form,
+            abstract_differential_form_monomial,
+            abstract_differential_form_atom,
+        ),
+    ):
+        return value
+    if isinstance(value, (zero_form_atom, zero_form_class)) or isinstance(
+        value, expr_numeric_types()
+    ):
+        return abstract_differential_form([abstract_differential_form_atom(value, 0)])
+    return value
+
+
+def _extDer_coframe(target):
+    if isinstance(target, abstract_differential_form_atom):
+        return target.primary_coframe
+    return None
+
+
+def _declared_extDer(form):
+    value = form._dgcv_extD_hook
+    if value is not None:
+        return value
+    partner = form._gen._partner
+    if partner is None or partner is form._gen:
+        return None
+    order = form.ext_deriv_order
+    twin = partner._derivatives.get(order) if order else partner
+    value = None if twin is None else twin._dgcv_extD_hook
+    return None if value is None else _custom_conj(value)
+
+
+def set_extDer_value(form, value):
+    target = _extDer_target(form)
+    value = _extDer_value(value)
+    coframe = _extDer_coframe(target)
+    if coframe is None:
+        target._set_dgcv_extD_hook(value)
+        return
+    for key, equation in coframe._conjugate_equations({target: value}).items():
+        coframe.structure_equations[key] = (
+            abstract_differential_form([]) if equation is None else equation
+        )
+
+
+def update_extDer_value(form, subs_rules, **kwargs):
+    from ..symbolic_router import subs
+
+    target = _extDer_target(form)
+    coframe = _extDer_coframe(target)
+    if coframe is None:
+        current = target._dgcv_extD_hook
+        if current is not None:
+            target._set_dgcv_extD_hook(_extDer_value(subs(current, subs_rules, **kwargs)))
+        return
+    current = coframe.structure_equations.get(target)
+    if current is not None:
+        coframe.structure_equations[target] = _extDer_value(
+            subs(current, subs_rules, **kwargs)
+        )
+
+
+_form_serials = itertools.count(1)
+_SESSION = os.urandom(8).hex()
+_generators = weakref.WeakValueDictionary()
+_CONJUGATE_MARKERS = {"holomorphic": "antiholomorphic", "antiholomorphic": "holomorphic"}
+
+
+def _normalized_coefficient(coeff):
+    coeff = to_active_engine(coeff)
+    if _scalar_is_zero(coeff):
+        coeff = 0
+    elif _scalar_is_one(coeff):
+        coeff = 1
+    if isinstance(coeff, numbers.Integral):
+        coeff = integer(coeff)
+    return coeff
+
+
 class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
     _dgcv_class_check = retrieve_passkey()
     _dgcv_category = "abstDFAtom"
@@ -206,25 +405,206 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
     def __dgcv_zero_obstr__(self):
         return _zero_obstruction(self)
 
-    def __init__(
-        self, coeff, degree, label=None, ext_deriv_order=0, _markers=frozenset()
+    def __new__(
+        cls,
+        coeff=1,
+        degree=0,
+        label=None,
+        ext_deriv_order=0,
+        _markers=frozenset(),
+        _namespace=None,
     ):
-        coeff = to_active_engine(coeff)
-        if _scalar_is_zero(coeff):
-            coeff = 0
-        elif _scalar_is_one(coeff):
-            coeff = 1
-        if isinstance(coeff, numbers.Integral):
-            coeff = integer(coeff)
+        if isinstance(label, abstract_differential_form_atom):
+            if label._gen is not None:
+                return label._gen._atom(coeff, ext_deriv_order)
+            label = None
+        self = object.__new__(cls)
+        coeff = _normalized_coefficient(coeff)
+        if label is None:
+            if ext_deriv_order:
+                coeff = _bare_scalar(coeff)
+            self._set_fields(coeff, degree, None, ext_deriv_order)
+            self._gen = None
+            self._own_markers = _markers
+            return self
+        owner = next((m for m in _markers if not isinstance(m, str)), None)
+        strings = frozenset(m for m in _markers if isinstance(m, str))
+        self._set_fields(integer(1), degree - ext_deriv_order, label, 0)
+        self._set_generator(strings, owner, _namespace)
+        if ext_deriv_order or not _scalar_is_one(coeff):
+            return self._atom(coeff, ext_deriv_order)
+        return self
+
+    def __init__(
+        self,
+        coeff,
+        degree,
+        label=None,
+        ext_deriv_order=0,
+        _markers=frozenset(),
+        _namespace=None,
+    ):
+        pass
+
+    def _set_fields(self, coeff, degree, label, ext_deriv_order):
         self.label = label
         self.degree = degree
         self.coeff = coeff
         self._coeff = coeff
         self.ext_deriv_order = ext_deriv_order
-        self._markers = _markers
         self._hash = None
-
+        self._dgcv_extD_hook = None
         self.coeffs = [coeff]
+
+    def _set_generator(self, markers, owner, namespace, token=None):
+        label = self.label
+        serial = next(_form_serials)
+        hash_label = label
+        if namespace is not None:
+            if isinstance(namespace, tuple):
+                key, hash_label = namespace, namespace[1]
+            else:
+                key = (namespace, label)
+            order, term_id = 0, key
+        elif (
+            not isinstance(label, str)
+            or self.degree == 0
+            or not creator_label_check_enabled()
+        ):
+            key, order, term_id = label, 0, label
+        else:
+            key, order, term_id = serial, serial, (label, serial)
+        self._gen = self
+        self._hash_label = hash_label
+        self._string_markers = markers
+        self._owner = owner
+        self._partner = None
+        self._derivatives = {}
+        self._namespace = namespace
+        self._key = key
+        self._by_label = order == 0 and namespace is None
+        self._order = order
+        self._term_id = term_id
+        self._token = (_SESSION, serial) if token is None else token
+        _generators[self._token] = self
+
+    def _atom(self, coeff, order=0):
+        coeff = _normalized_coefficient(coeff)
+        if not _scalar_is_one(coeff):
+            if self.degree + order:
+                return abstract_differential_form_monomial._from_sorted(
+                    coeff, (self._atom(1, order),)
+                )
+            obj = object.__new__(type(self))
+            obj._set_fields(coeff, 0, self.label, 0)
+            obj._gen = self
+            return obj
+        if not order:
+            return self
+        found = self._derivatives.get(order)
+        if found is None:
+            found = object.__new__(type(self))
+            found._set_fields(coeff, self.degree + order, self.label, order)
+            found._gen = self
+            found._term_id = (self._term_id, order)
+            self._derivatives[order] = found
+        return found
+
+    def _rescaled(self, coeff):
+        generator = self._gen
+        if generator is None:
+            return abstract_differential_form_atom(
+                coeff,
+                self.degree,
+                ext_deriv_order=self.ext_deriv_order,
+                _markers=self._own_markers,
+            )
+        return generator._atom(coeff, self.ext_deriv_order)
+
+    @property
+    def _unit(self):
+        generator = self._gen
+        if generator is None:
+            return self if _scalar_is_one(self.coeff) else self._rescaled(1)
+        order = self.ext_deriv_order
+        return generator._atom(1, order) if order else generator
+
+    def _formal_derivative(self):
+        generator = self._gen
+        order = self.ext_deriv_order + 1
+        if generator is None:
+            return abstract_differential_form_atom(
+                self.coeff,
+                self.degree + 1,
+                ext_deriv_order=order,
+                _markers=frozenset(
+                    m
+                    for m in self._own_markers
+                    if m != "holomorphic" and m != "antiholomorphic"
+                ),
+            )
+        return generator._atom(self.coeff, order)
+
+    def _fresh(self):
+        generator = self._gen
+        return abstract_differential_form_atom(
+            1,
+            generator.degree,
+            label=generator.label,
+            _markers=generator._string_markers,
+            _namespace=generator._namespace,
+        )
+
+    def _same_form(self, other):
+        first, second = self._gen, other._gen
+        return first is second or (
+            first is not None and second is not None and first._key == second._key
+        )
+
+    @property
+    def _markers(self):
+        generator = self._gen
+        if generator is None:
+            return self._own_markers
+        owner = generator._owner
+        if owner is None:
+            return generator._string_markers
+        return generator._string_markers | {owner}
+
+    def _conjugate_generator(self):
+        partner = self._paired_form()
+        if partner is not None:
+            return partner._gen
+        if "real" in self._string_markers:
+            return self
+        partner = self._partner
+        if partner is None:
+            pref = conjugation_prefix()
+            label = self.label
+            if not isinstance(label, str):
+                return self
+            label = label[len(pref) :] if label.startswith(pref) else f"{pref}{label}"
+            namespace = self._namespace
+            if isinstance(namespace, tuple):
+                name = namespace[1]
+                name = name[len(pref) :] if name.startswith(pref) else f"{pref}{name}"
+                namespace = (namespace[0], name)
+            partner = abstract_differential_form_atom(
+                1,
+                self.degree,
+                label=label,
+                _markers=frozenset(_CONJUGATE_MARKERS.get(m, m) for m in self._string_markers),
+                _namespace=namespace,
+            )
+            partner._partner = self
+            self._partner = partner
+        return partner
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
 
     @property
     def is_zero(self):
@@ -242,9 +622,12 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
     def primary_coframe(self):
         if self.ext_deriv_order or not isinstance(self.label, str):
             return None
-        for marker in self._markers:
-            if not isinstance(marker, str):
-                return marker if self in marker.forms else None
+        generator = self._gen
+        owner = generator._owner
+        if owner is not None:
+            return owner if self in owner.forms else None
+        if not generator._by_label:
+            return None
         registry = get_variable_registry()
         info = registry["paths"].get(self.label)
         if info is None:
@@ -264,6 +647,9 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
         if kind.startswith("differential_form") and self not in coframe.forms:
             return None
         return coframe
+
+    def _set_dgcv_extD_hook(self, value):
+        self._dgcv_extD_hook = value
 
     def _coframe_slot(self, name):
         coframe = self.primary_coframe
@@ -292,10 +678,10 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
         if not self.ext_deriv_order:
             return self
         if self.label is None:
-            return abstract_differential_form_atom(self.coeff, 0, _markers=self._markers)
-        return abstract_differential_form_atom(
-            1, self.degree - self.ext_deriv_order, self.label, 0, self._markers
-        )
+            return abstract_differential_form_atom(
+                self.coeff, 0, _markers=self._markers
+            )
+        return self._gen
 
     def _sage_(self):
         raise AttributeError
@@ -306,11 +692,13 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
         """
         if not isinstance(other, abstract_differential_form_atom):
             return NotImplemented
+        if self is other:
+            return True
         return (
-            scalars_equal(self.coeff, other.coeff)
+            self._same_form(other)
             and self.degree == other.degree
-            and self.label == other.label
             and self.ext_deriv_order == other.ext_deriv_order
+            and scalars_equal(self.coeff, other.coeff)
         )
 
     def __hash__(self):
@@ -319,18 +707,50 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
         """
         h = self._hash
         if h is None:
-            h = hash((self.coeff, self.degree, self.label, self.ext_deriv_order))
+            generator = self._gen
+            label = self.label if generator is None else generator._hash_label
+            h = hash((self.coeff, self.degree, label, self.ext_deriv_order))
             self._hash = h
         return h
 
     def __reduce__(self):
         coeff = self.coeff
         carried = not isinstance(coeff, (zero_form_class, zero_form_atom))
-        state = {key: value for key, value in self.__dict__.items() if key != "_hash"}
+        generator = self._gen
+        if generator is None:
+            state = {key: value for key, value in self.__dict__.items() if key != "_hash"}
+            return (
+                abstract_differential_form_atom._from_pickle,
+                (
+                    coeff if carried else None,
+                    carried,
+                    self.degree,
+                    self.label,
+                    self.ext_deriv_order,
+                ),
+                state,
+            )
+        if generator is self:
+            return (
+                abstract_differential_form_atom._generator_from_pickle,
+                (
+                    self._token,
+                    self.label,
+                    self.degree,
+                    tuple(sorted(self._string_markers)),
+                    self._namespace,
+                    self._by_label,
+                ),
+                {
+                    "owner": self._owner,
+                    "partner": self._partner,
+                    "extD": self._dgcv_extD_hook,
+                },
+            )
         return (
-            abstract_differential_form_atom._from_pickle,
-            (coeff if carried else None, carried, self.degree, self.label, self.ext_deriv_order),
-            state,
+            abstract_differential_form_atom._atom_from_pickle,
+            (generator, coeff if carried else None, carried, self.ext_deriv_order),
+            None if carried else {"coeff": coeff},
         )
 
     @classmethod
@@ -339,57 +759,65 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
         obj._hash = hash((coeff, degree, label, ext_deriv_order)) if carried else None
         return obj
 
+    @classmethod
+    def _generator_from_pickle(cls, token, label, degree, markers, namespace, by_label):
+        found = _generators.get(token)
+        if found is not None:
+            return found
+        obj = object.__new__(cls)
+        obj._set_fields(integer(1), degree, label, 0)
+        obj._set_generator(frozenset(markers), None, namespace, token=token)
+        if by_label and not obj._by_label and namespace is None:
+            obj._key, obj._order, obj._term_id, obj._by_label = label, 0, label, True
+        obj._restoring = True
+        return obj
+
+    @classmethod
+    def _atom_from_pickle(cls, generator, coeff, carried, ext_deriv_order):
+        if carried:
+            return generator._atom(coeff, ext_deriv_order)
+        obj = object.__new__(cls)
+        obj._set_fields(None, generator.degree + ext_deriv_order, generator.label, ext_deriv_order)
+        obj._gen = generator
+        return obj
+
+    def __setstate__(self, state):
+        generator = self.__dict__.get("_gen")
+        if generator is None:
+            self.__dict__.update(state)
+        elif generator is not self:
+            coeff = state["coeff"]
+            self.coeff = self._coeff = coeff
+            self.coeffs = [coeff]
+        elif self.__dict__.pop("_restoring", False):
+            self._owner = state["owner"]
+            self._partner = state["partner"]
+            self._dgcv_extD_hook = state["extD"]
+
     def _paired_form(self):
         if self.ext_deriv_order or not isinstance(self.label, str):
             return None
-        coframe = next((m for m in self._markers if not isinstance(m, str)), None)
+        coframe = self._gen._owner
         if coframe is None:
             return None
         rules = coframe.conj_rules
         for index, form in enumerate(coframe.forms):
-            if form.label == self.label:
+            if form._same_form(self):
                 target = rules.get(index, index)
                 return None if target == index else coframe.forms[target]
         return None
 
     def _eval_conjugate(self):
-        partner = self._paired_form()
-        if partner is not None:
-            return abstract_differential_form_atom(
-                _custom_conj(self.coeff),
-                self.degree,
-                label=partner.label,
-                ext_deriv_order=self.ext_deriv_order,
-                _markers=partner._markers,
-            )
-        if self.label:
-            pref = conjugation_prefix()
-            prefL = len(pref)
-            if "real" in self._markers:
-                label = self.label
-            elif self.label[0:prefL] == pref:
-                label = self.label[prefL:]
-            else:
-                label = f"{pref}{self.label}"
-        else:
-            label = None
-
-        def cMarkers(marker):
-            if marker == "holomorphic":
-                return "antiholomorphic"
-            if marker == "antiholomorphic":
-                return "holomorphic"
-            return marker
-
-        new_markers = frozenset([cMarkers(j) for j in self._markers])
+        generator = self._gen
         coeff = _custom_conj(self.coeff)
-        return abstract_differential_form_atom(
-            coeff,
-            self.degree,
-            label=label,
-            ext_deriv_order=self.ext_deriv_order,
-            _markers=new_markers,
-        )
+        if generator is None:
+            return abstract_differential_form_atom(
+                coeff,
+                self.degree,
+                ext_deriv_order=self.ext_deriv_order,
+                _markers=frozenset(_CONJUGATE_MARKERS.get(m, m) for m in self._own_markers),
+            )
+        return generator._conjugate_generator()._atom(coeff, self.ext_deriv_order)
 
     def __repr__(self):
         """String representation for abstract_DF_atom."""
@@ -404,9 +832,17 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
             )
         coeff_sympy = as_engine_scalar(self.coeff)
         if _scalar_is_one(coeff_sympy):
-            return ext_der_repr(str(self.label), self.ext_deriv_order) if self.label else "1"
+            return (
+                ext_der_repr(str(self.label), self.ext_deriv_order)
+                if self.label
+                else "1"
+            )
         elif _scalar_is_minus_one(coeff_sympy):
-            return ext_der_repr(f"-{self.label}", self.ext_deriv_order) if self.label else "-1"
+            return (
+                ext_der_repr(f"-{self.label}", self.ext_deriv_order)
+                if self.label
+                else "-1"
+            )
         else:
             # Wrap in parentheses if there are multiple terms
             coeff_str = (
@@ -427,6 +863,8 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
             return "0"
         if isinstance(self.coeff, (zero_form_atom, zero_form_class)):
             coeff_latex = _routed_latex(self.coeff)
+            if self.label and coeff_needs_parens_latex(coeff_latex):
+                coeff_latex = f"\\left({coeff_latex}\\right)"
             return ext_der_latex(
                 f"{coeff_latex}{bar_label_latex(self.label)}"
                 if self.label
@@ -475,9 +913,17 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
             )
         coeff_sympy = as_engine_scalar(self.coeff)
         if _scalar_is_one(coeff_sympy):
-            return ext_der_str(str(self.label), self.ext_deriv_order) if self.label else "1"
+            return (
+                ext_der_str(str(self.label), self.ext_deriv_order)
+                if self.label
+                else "1"
+            )
         elif _scalar_is_minus_one(coeff_sympy):
-            return ext_der_str(f"-{self.label}", self.ext_deriv_order) if self.label else "-1"
+            return (
+                ext_der_str(f"-{self.label}", self.ext_deriv_order)
+                if self.label
+                else "-1"
+            )
         else:
             # Wrap in parentheses if there are multiple terms
             coeff_str = (
@@ -520,8 +966,7 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
             # Special case: label None and degree 0
             if self.label is None and self.degree == 0:
                 return other.label is None and other.degree == 0
-            # Otherwise, compare labels
-            return self.label == other.label
+            return self._same_form(other)
 
         elif isinstance(other, abstract_differential_form_monomial):
             # Match against all factors in the monomial
@@ -544,14 +989,12 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
         constraints = kwargs.pop("constraints", None)
         with_conjugates = kwargs.pop("with_conjugates", True)
         if constraints is not None:
-            return _simplify_under_constraints(self, constraints, with_conjugates, **kwargs)
-        return abstract_differential_form_atom(
-            _routed_simplify(self.coeff, **kwargs),
-            self.degree,
-            self.label,
-            ext_deriv_order=self.ext_deriv_order,
-            _markers=self._markers,
-        )
+            return _simplify_under_constraints(
+                self, constraints, with_conjugates, **kwargs
+            )
+        if self._gen is not None and self.degree:
+            return self
+        return self._rescaled(_routed_simplify(self.coeff, **kwargs))
 
     def _eval_canonicalize(self, depth=1000):
         if hasattr(self.coeff, "_eval_canonicalize"):
@@ -560,22 +1003,10 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
             new_coeff = self.coeff
         if new_coeff is self.coeff:
             return self
-        return abstract_differential_form_atom(
-            new_coeff,
-            self.degree,
-            self.label,
-            ext_deriv_order=self.ext_deriv_order,
-            _markers=self._markers,
-        )
+        return self._rescaled(new_coeff)
 
     def _map_coefficients(self, fn):
-        return abstract_differential_form_atom(
-            fn(self.coeff),
-            self.degree,
-            self.label,
-            ext_deriv_order=self.ext_deriv_order,
-            _markers=self._markers,
-        )
+        return self._rescaled(fn(self.coeff))
 
     def _induce_method_from_descending(self, method_name, **kwargs):
         new_coeff = (
@@ -583,18 +1014,14 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
             if hasattr(self.coeff, method_name)
             else self.coeff
         )
-        return abstract_differential_form_atom(
-            new_coeff,
-            self.degree,
-            self.label,
-            ext_deriv_order=self.ext_deriv_order,
-            _markers=self._markers,
-        )
+        return self._rescaled(new_coeff)
 
     def _subs_dgcv(self, data, with_diff_corollaries=False, with_conjugates=None):
         # an alias for regular subs so that other functions can know the with_diff_corollaries keyword is available
         return self.subs(
-            data, with_diff_corollaries=with_diff_corollaries, with_conjugates=with_conjugates
+            data,
+            with_diff_corollaries=with_diff_corollaries,
+            with_conjugates=with_conjugates,
         )
 
     def subs(self, subs_data, with_diff_corollaries=False, with_conjugates=None):
@@ -630,27 +1057,46 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
             else:
                 new_coeff = (self.coeff).subs(subs_data)
         for k, v in subs_data.items():
-            if isinstance(k, abstract_differential_form_atom):
+            if _is_scaled_form(k):
+                k, k_coeff = k._seperated_form
+            elif isinstance(k, abstract_differential_form_atom):
+                k_coeff = k.coeff
+            else:
+                continue
+            if (
+                self.degree == k.degree
+                and self._same_form(k)
+                and self.ext_deriv_order == k.ext_deriv_order
+                and (self._gen is not None or self._markers == k._markers)
+            ):
+                coeff = self.coeff if new_coeff is None else new_coeff
+                if _scalar_is_one(k_coeff):
+                    return coeff * v
+                return _exact_quotient(coeff, k_coeff) * v
+        if with_diff_corollaries and self.ext_deriv_order and self._gen is not None:
+            for k, v in subs_data.items():
+                if _is_scaled_form(k):
+                    k, k_coeff = k._seperated_form
+                elif isinstance(k, abstract_differential_form_atom):
+                    k_coeff = k.coeff
+                else:
+                    continue
                 if (
-                    self.degree == k.degree
-                    and self.label == k.label
-                    and self.ext_deriv_order == k.ext_deriv_order
-                    and self._markers == k._markers
+                    k._gen is not None
+                    and self._same_form(k)
+                    and k.ext_deriv_order < self.ext_deriv_order
                 ):
-                    if new_coeff is None:
-                        return (self.coeff / k.coeff) * v
-                    else:
-                        return (new_coeff / k.coeff) * v
+                    coeff = self.coeff if new_coeff is None else new_coeff
+                    image = (
+                        coeff * v
+                        if _scalar_is_one(k_coeff)
+                        else _exact_quotient(coeff, k_coeff) * v
+                    )
+                    return extDer(image, order=self.ext_deriv_order - k.ext_deriv_order)
         if new_coeff is None:
             return self
         else:
-            return abstract_differential_form_atom(
-                new_coeff,
-                self.degree,
-                self.label,
-                self.ext_deriv_order,
-                _markers=self._markers,
-            )
+            return self._rescaled(new_coeff)
 
     @property
     def free_symbols(self):
@@ -658,17 +1104,7 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
 
     @property
     def _seperated_form(self):
-        if _scalar_is_one(self.coeff):
-            newAtom = self
-        else:
-            newAtom = abstract_differential_form_atom(
-                1,
-                self.degree,
-                label=self.label,
-                ext_deriv_order=self.ext_deriv_order,
-                _markers=self._markers,
-            )
-        return newAtom, self.coeff
+        return self._unit, self.coeff
 
     def coefficient(self, *forms):
         _check_wedge_forms(forms)
@@ -720,13 +1156,11 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
         elif isinstance(other, (zero_form_atom, zero_form_class)) or isinstance(
             other, expr_numeric_types()
         ):
-            return abstract_differential_form_atom(
-                self.coeff * other,
-                self.degree,
-                self.label,
-                ext_deriv_order=self.ext_deriv_order,
-                _markers=self._markers,
-            )
+            if self.label is None and self.ext_deriv_order:
+                return abstract_differential_form_monomial(
+                    [abstract_differential_form_atom(other, 0), self]
+                )
+            return self._rescaled(self.coeff * other)
         else:
             return NotImplemented
 
@@ -738,13 +1172,11 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
         elif isinstance(other, (zero_form_atom, zero_form_class)) or isinstance(
             other, expr_numeric_types()
         ):
-            return abstract_differential_form_atom(
-                self.coeff * other,
-                self.degree,
-                self.label,
-                ext_deriv_order=self.ext_deriv_order,
-                _markers=self._markers,
-            )
+            if self.label is None and self.ext_deriv_order:
+                return abstract_differential_form_monomial(
+                    [abstract_differential_form_atom(other, 0), self]
+                )
+            return self._rescaled(self.coeff * other)
         else:
             return NotImplemented
 
@@ -761,7 +1193,7 @@ class abstract_differential_form_atom(_coefficient_mapped, dgcv_class):
         ):
             if _scalar_is_zero(other):
                 raise ZeroDivisionError("division by zero")
-            return (1 / other) * self
+            return _exact_quotient(1, other) * self
         return NotImplemented
 
     def __neg__(self):
@@ -883,9 +1315,17 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
         if not all(
             isinstance(elem, abstract_differential_form_atom) for elem in factors
         ):
-            raise TypeError(
-                "`abstract_DF_monomial` expects `factors` to be a list of `abstract_DF_atom`"
-            )
+            flat = []
+            for elem in factors:
+                if isinstance(elem, abstract_differential_form_monomial):
+                    flat.extend(elem.factors_sorted)
+                elif isinstance(elem, abstract_differential_form_atom):
+                    flat.append(elem)
+                else:
+                    raise TypeError(
+                        "`abstract_DF_monomial` expects `factors` to be a list of `abstract_DF_atom`"
+                    )
+            factors = flat
 
         class DegreeLabelSortable:
             def __init__(self, atom):
@@ -907,9 +1347,7 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
             def __le__(self, other):
                 return self < other or self == other
 
-        weighted_objs = [
-            SortableObj((j, (j.degree, barSortedStr(j.label)))) for j in factors
-        ]
+        weighted_objs = [SortableObj((j, _wedge_place(j))) for j in factors]
         parity, objs_sorted, _ = weightedPermSign(
             weighted_objs,
             [DegreeLabelSortable(j) for j in factors],
@@ -939,18 +1377,7 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
                     else 0
                 )
             if j.place[0] != 0:
-                if _scalar_is_one(j.value.coeff):
-                    new_objs.append(j.value)
-                else:
-                    new_objs.append(
-                        abstract_differential_form_atom(
-                            1,
-                            j.value.degree,
-                            j.value.label,
-                            j.value.ext_deriv_order,
-                            j.value._markers,
-                        )
-                    )
+                new_objs.append(j.value._unit)
 
         consolidated_factor = abstract_differential_form_atom(
             coeffFactor, 0
@@ -961,18 +1388,13 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
         else:
             self.factors_sorted = [consolidated_factor] + new_objs
             self._coeff = coeffFactor
-        if (
-            len(self.factors_sorted) != len(set(self.factors_sorted))
-            or len(self.factors_sorted) == 0
-        ):
+        if len(self.factors_sorted) == 0 or _repeats_odd_factor(self.factors_sorted):
             self.factors_sorted = [abstract_differential_form_atom(0, 0)]
+            self._coeff = 0
         self.factors = factors
-        self.str_ids = tuple(
-            "<Coeff>"
-            if i == 0 and factor.label is None
-            else (factor.label if factor.label is not None else "<None>")
-            for i, factor in enumerate(self.factors_sorted)
-        )
+        fs = self.factors_sorted
+        self.str_ids = _factor_ids(fs)
+        self._lone = len(fs) == 2 and fs[1].label is not None
         self.degree = sum(
             factor.degree
             for factor in self.factors
@@ -988,14 +1410,47 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
         obj.factors_sorted = factors
         obj._coeff = factors[0].coeff
         obj.factors = factors
-        obj.str_ids = tuple(
-            "<Coeff>"
-            if i == 0 and factor.label is None
-            else (factor.label if factor.label is not None else "<None>")
-            for i, factor in enumerate(factors)
-        )
+        obj.str_ids = _factor_ids(factors)
         obj.degree = sum(factor.degree for factor in tail)
+        obj._lone = len(factors) == 2 and factors[1].label is not None
         return obj
+
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state.pop("str_ids", None)
+        return state
+
+    def __getattr__(self, name):
+        if name == "str_ids" and "factors_sorted" in self.__dict__:
+            ids = self.str_ids = _factor_ids(self.factors_sorted)
+            return ids
+        raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
+
+    def _lone_form(self):
+        if self._lone:
+            return self.factors_sorted[1]
+        raise AttributeError
+
+    @property
+    def label(self):
+        return self._lone_form().label
+
+    @property
+    def ext_deriv_order(self):
+        return self._lone_form().ext_deriv_order
+
+    @property
+    def source_form(self):
+        return self._lone_form().source_form
+
+    @property
+    def _seperated_form(self):
+        return self._lone_form(), self.factors_sorted[0].coeff
+
+    @property
+    def primary_coframe(self):
+        self._lone_form()
+        return None
 
     def _sage_(self):
         raise AttributeError
@@ -1099,7 +1554,9 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
         constraints = kwargs.pop("constraints", None)
         with_conjugates = kwargs.pop("with_conjugates", True)
         if constraints is not None:
-            return _simplify_under_constraints(self, constraints, with_conjugates, **kwargs)
+            return _simplify_under_constraints(
+                self, constraints, with_conjugates, **kwargs
+            )
         return abstract_differential_form_monomial(
             [j._eval_simplify(**kwargs) for j in self.factors]
         )
@@ -1118,23 +1575,34 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
     def _subs_dgcv(self, data, with_diff_corollaries=False, with_conjugates=None):
         # an alias for regular subs so that other functions can know the with_diff_corollaries keyword is available
         return self.subs(
-            data, with_diff_corollaries=with_diff_corollaries, with_conjugates=with_conjugates
+            data,
+            with_diff_corollaries=with_diff_corollaries,
+            with_conjugates=with_conjugates,
         )
 
     def subs(self, subs_data, with_diff_corollaries=False, with_conjugates=None):
         close = with_diff_corollaries if with_conjugates is None else with_conjugates
         if close and isinstance(subs_data, dict):
             subs_data = _conjugate_closure(subs_data, "subs")
-        return abstract_differential_form_monomial(
-            [
-                j._subs_dgcv(
-                    subs_data,
-                    with_diff_corollaries=with_diff_corollaries,
-                    with_conjugates=False,
-                )
-                for j in self.factors_sorted
-            ]
-        )
+        images = [
+            j._subs_dgcv(
+                subs_data,
+                with_diff_corollaries=with_diff_corollaries,
+                with_conjugates=False,
+            )
+            for j in self.factors_sorted
+        ]
+        if all(
+            isinstance(
+                j, (abstract_differential_form_atom, abstract_differential_form_monomial)
+            )
+            for j in images
+        ):
+            return abstract_differential_form_monomial(images)
+        product = images[0]
+        for image in images[1:]:
+            product = product * image
+        return product
 
     def _map_coefficients(self, fn):
         return abstract_differential_form_monomial(
@@ -1155,6 +1623,11 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
         """
         LaTeX representation
         """
+        if self._lone:
+            return _scaled_form_latex(self.factors_sorted[0].coeff, self.factors_sorted[1])
+        return self._latex_term()
+
+    def _latex_term(self):
         # Handle the leading degree 0 factor (coefficient)
         coeff0 = self.factors_sorted[0]
         if isinstance(coeff0, abstract_differential_form_atom):
@@ -1179,10 +1652,10 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
                 coeff_latex = "0"
             else:
                 coeff_latex = _routed_latex(coeff0)
-                if isinstance(coeff_inner.base, tuple) and coeff_inner.base[0] in {
-                    "sub",
-                    "add",
-                }:
+                if (
+                    isinstance(coeff_inner.base, tuple)
+                    and coeff_inner.base[0] in {"sub", "add"}
+                ) or coeff_needs_parens_latex(coeff_latex):
                     coeff_latex = f"\\left({coeff_latex}\\right)"
         else:
             if _scalar_is_one(coeff_inner):
@@ -1231,10 +1704,11 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
             coeff_str = coeff0.__str__()
         elif isinstance(coeff_inner, zero_form_class):
             coeff_str = coeff0.__str__()
-            if isinstance(coeff_inner.base, tuple) and coeff_inner.base[0] in {
-                "sub",
-                "add",
-            }:
+            if (
+                isinstance(coeff_inner.base, tuple)
+                and coeff_inner.base[0] in {"sub", "add"}
+                and not _is_parenthesized(coeff_str)
+            ):
                 coeff_str = f"({coeff_str})"
         else:
             coeff_str = str(coeff0)
@@ -1271,6 +1745,9 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
         elif isinstance(other, (zero_form_class, zero_form_atom)) or isinstance(
             other, expr_numeric_types()
         ):
+            if self._lone:
+                fs = self.factors_sorted
+                return fs[1]._rescaled(fs[0].coeff * other)
             # Scalar multiplication (prepend as an atom with degree 0)
             other_sympy = as_engine_scalar(other)
             return abstract_differential_form_monomial(
@@ -1286,6 +1763,12 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
 
     def __rmul__(self, other):
         """Handle right multiplication (symmetrically supports scalar * abstract_DF_monomial)."""
+        if self._lone and (
+            isinstance(other, (zero_form_class, zero_form_atom))
+            or isinstance(other, expr_numeric_types())
+        ):
+            fs = self.factors_sorted
+            return fs[1]._rescaled(fs[0].coeff * other)
         if isinstance(other, expr_numeric_types()):
             other_sympy = as_engine_scalar(other)
             return abstract_differential_form_monomial(
@@ -1310,7 +1793,7 @@ class abstract_differential_form_monomial(_coefficient_mapped, dgcv_class):
         ):
             if _scalar_is_zero(other):
                 raise ZeroDivisionError("division by zero")
-            return (1 / other) * self
+            return _exact_quotient(1, other) * self
         return NotImplemented
 
     def __neg__(self):
@@ -1435,6 +1918,20 @@ class abstract_differential_form(_coefficient_mapped, dgcv_class):
         self._hash = None
         self._coefficient_key = None
 
+    @classmethod
+    def _from_terms(cls, terms):
+        terms = tuple(term for term in terms if not term.is_zero)
+        if not terms:
+            return cls([])
+        obj = object.__new__(cls)
+        obj.terms = terms
+        obj.degree = (
+            terms[0].degree if all(j.degree == terms[0].degree for j in terms) else None
+        )
+        obj._hash = None
+        obj._coefficient_key = None
+        return obj
+
     def _sage_(self):
         raise AttributeError
 
@@ -1472,7 +1969,9 @@ class abstract_differential_form(_coefficient_mapped, dgcv_class):
 
         # Rebuild simplified terms list
         simplified_terms = [
-            abstract_differential_form_monomial._from_sorted(data["coeff"], data["tail"])
+            abstract_differential_form_monomial._from_sorted(
+                data["coeff"], data["tail"]
+            )
             for key, data in term_dict.items()
             if not _scalar_is_zero(data["coeff"])
         ]
@@ -1525,7 +2024,9 @@ class abstract_differential_form(_coefficient_mapped, dgcv_class):
             for term in self.terms
             if not any(factor in one_forms for factor in term.factors_sorted[1:])
         ]
-        return self if len(kept) == len(self.terms) else abstract_differential_form(kept)
+        return (
+            self if len(kept) == len(self.terms) else abstract_differential_form(kept)
+        )
 
     def _convert_to_tp(self):
         return _form_tp(self)
@@ -1592,7 +2093,9 @@ class abstract_differential_form(_coefficient_mapped, dgcv_class):
         constraints = kwargs.pop("constraints", None)
         with_conjugates = kwargs.pop("with_conjugates", True)
         if constraints is not None:
-            return _simplify_under_constraints(self, constraints, with_conjugates, **kwargs)
+            return _simplify_under_constraints(
+                self, constraints, with_conjugates, **kwargs
+            )
         return abstract_differential_form(
             [j._eval_simplify(**kwargs) for j in self.terms]
         )
@@ -1608,23 +2111,32 @@ class abstract_differential_form(_coefficient_mapped, dgcv_class):
     def _subs_dgcv(self, data, with_diff_corollaries=False, with_conjugates=None):
         # an alias for regular subs so that other functions can know the with_diff_corollaries keyword is available
         return self.subs(
-            data, with_diff_corollaries=with_diff_corollaries, with_conjugates=with_conjugates
+            data,
+            with_diff_corollaries=with_diff_corollaries,
+            with_conjugates=with_conjugates,
         )
 
     def subs(self, subs_data, with_diff_corollaries=False, with_conjugates=None):
         close = with_diff_corollaries if with_conjugates is None else with_conjugates
         if close and isinstance(subs_data, dict):
             subs_data = _conjugate_closure(subs_data, "subs")
-        return abstract_differential_form(
-            [
-                j._subs_dgcv(
-                    subs_data,
-                    with_diff_corollaries=with_diff_corollaries,
-                    with_conjugates=False,
-                )
-                for j in self.terms
-            ]
-        )
+        terms = []
+        for j in self.terms:
+            image = j._subs_dgcv(
+                subs_data,
+                with_diff_corollaries=with_diff_corollaries,
+                with_conjugates=False,
+            )
+            if isinstance(image, abstract_differential_form):
+                terms.extend(image.terms)
+            elif isinstance(
+                image,
+                (abstract_differential_form_monomial, abstract_differential_form_atom),
+            ):
+                terms.append(image)
+            else:
+                terms.append(abstract_differential_form_atom(image, 0))
+        return abstract_differential_form(terms)
 
     def _map_coefficients(self, fn):
         return abstract_differential_form(
@@ -1718,6 +2230,15 @@ class abstract_differential_form(_coefficient_mapped, dgcv_class):
             return other.__mul__(self)
         return NotImplemented
 
+    def __truediv__(self, other):
+        if isinstance(other, (zero_form_class, zero_form_atom)) or isinstance(
+            other, expr_numeric_types()
+        ):
+            if _scalar_is_zero(other):
+                raise ZeroDivisionError("division by zero")
+            return _exact_quotient(1, other) * self
+        return NotImplemented
+
     def __neg__(self):
         return -1 * self
 
@@ -1742,10 +2263,10 @@ class abstract_differential_form(_coefficient_mapped, dgcv_class):
     def _latex(self, printer=None, raw=True, **kwargs):
         """LaTeX representation for SymPy's LaTeX printer."""
         if len(self.terms) == 1:
-            return _routed_latex(self.terms[0])
+            return self.terms[0]._latex_term()
 
         # Build the LaTeX string for terms
-        terms_latex = [_routed_latex(term) for term in self.terms]
+        terms_latex = [term._latex_term() for term in self.terms]
 
         result = terms_latex[0] if len(terms_latex) > 0 else ""
         for term in terms_latex[1:]:
@@ -1816,11 +2337,15 @@ def _form_tp(form):
 
 def _form_dual(form):
     if form.degree != 1:
-        raise TypeError("`dual` of a form is defined for 1-forms; higher degrees pair through `form(X, ...)`")
+        raise TypeError(
+            "`dual` of a form is defined for 1-forms; higher degrees pair through `form(X, ...)`"
+        )
     entries = form.coefficients()
     frame = _unit_frame([unit for key in entries for unit in key])
     if frame is None:
-        raise TypeError("the 1-form belongs to no coframe, so it has no dual vector field")
+        raise TypeError(
+            "the 1-form belongs to no coframe, so it has no dual vector field"
+        )
     index = {unit: idx for idx, unit in enumerate(frame.coframe.forms)}
     return frame.element({index[key[0]]: value for key, value in entries.items()})
 
@@ -1870,10 +2395,14 @@ def _multivector_frame(tensor):
     for key in tensor.coeff_dict:
         for idx, valence, card in key:
             if valence != 1:
-                raise TypeError("a form evaluates on multivectors, not on tensors with covariant factors")
+                raise TypeError(
+                    "a form evaluates on multivectors, not on tensors with covariant factors"
+                )
             space = getattr(card, "space", None)
             if not query_dgcv_categories(space, "eds_frame"):
-                raise TypeError("a form evaluates on multivectors over an abstract frame")
+                raise TypeError(
+                    "a form evaluates on multivectors over an abstract frame"
+                )
             frames.add(space)
     if len(frames) != 1:
         raise TypeError("the multivector mixes frames")
@@ -1882,7 +2411,9 @@ def _multivector_frame(tensor):
 
 def _evaluate_on_multivector(form, tensor):
     if tensor.shape not in ("skew", "all", "general"):
-        raise TypeError("a form evaluates on skew or general tensors of vectors, not on a symmetric tensor")
+        raise TypeError(
+            "a form evaluates on skew or general tensors of vectors, not on a symmetric tensor"
+        )
     if tensor.min_degree != tensor.max_degree:
         raise TypeError("a multivector of mixed degree cannot be evaluated")
     frame = _multivector_frame(tensor)
@@ -1897,12 +2428,18 @@ def _evaluate_on_multivector(form, tensor):
     if degree == 0 or p == 0:
         return 0
     if p > degree:
-        raise TypeError(f"a {degree}-form takes a multivector of degree at most {degree}; received {p}")
+        raise TypeError(
+            f"a {degree}-form takes a multivector of degree at most {degree}; received {p}"
+        )
     entries = form.coefficients()
-    if _unit_frame([unit for key in entries for unit in key]) is not frame:
-        raise TypeError("the multivector belongs to another frame than the form's coframe")
     index = {unit: idx for idx, unit in enumerate(frame.coframe.forms)}
-    current = {tuple(index[unit] for unit in key): value for key, value in entries.items()}
+    if not all(unit in index for key in entries for unit in key):
+        raise TypeError(
+            "the multivector belongs to another frame than the form's coframe"
+        )
+    current = {
+        tuple(index[unit] for unit in key): value for key, value in entries.items()
+    }
     total = {}
     for key, weight in tensor.coeff_dict.items():
         if _scalar_is_zero(weight):
@@ -1943,9 +2480,11 @@ def _evaluate_on_vectors(form, vectors):
     if degree == 0:
         return 0
     entries = form.coefficients()
-    if _unit_frame([unit for key in entries for unit in key]) is not frame:
-        raise TypeError("the vector fields belong to another frame than the form's coframe")
     index = {unit: idx for idx, unit in enumerate(frame.coframe.forms)}
+    if not all(unit in index for key in entries for unit in key):
+        raise TypeError(
+            "the vector fields belong to another frame than the form's coframe"
+        )
     current = {
         tuple(index[unit] for unit in key): value for key, value in entries.items()
     }

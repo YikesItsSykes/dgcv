@@ -43,6 +43,18 @@ REAL_IMPLYING_ASSUMPTIONS = frozenset(
 )
 
 
+CONSTANT_ALIASES = frozenset({"parameter", "parameters"})
+
+
+def canonical_assumptions(declared):
+    if not CONSTANT_ALIASES & declared.keys():
+        return declared
+    return {
+        ("constant" if name in CONSTANT_ALIASES else name): value
+        for name, value in declared.items()
+    }
+
+
 def parse_assumptions(assumptions):
     if assumptions is None:
         return {}
@@ -52,6 +64,7 @@ def parse_assumptions(assumptions):
         declared = dict(assumptions)
     else:
         declared = dict.fromkeys(assumptions, True)
+    declared = canonical_assumptions(declared)
     for name, value in declared.items():
         if name not in ASSUMPTION_NAMES or not isinstance(value, bool):
             raise ValueError(

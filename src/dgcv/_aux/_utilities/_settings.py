@@ -85,6 +85,7 @@ def set_dgcv_settings(
     conjugation_prefix: str | None = None,
     fallback_conjugate_prefix: str | None = None,
     simplify_singularity_ideals_by_default: str | None = None,
+    surface_singularities_automatically: bool | None = None,
     forgo_CAS_provenance_pruning: bool | None = None,
     forgo_builtin_probabilistic_shortcuts: bool | None = None,
     secondary_time_budget: float | None = _UNSET,
@@ -349,6 +350,11 @@ def set_dgcv_settings(
         _apply_keyval(
             "simplify_singularity_ideals_by_default",
             simplify_singularity_ideals_by_default is True,
+        )
+    if surface_singularities_automatically is not None:
+        _apply_keyval(
+            "surface_singularities_automatically",
+            surface_singularities_automatically is True,
         )
 
     if forgo_warnings is not None:
@@ -661,6 +667,7 @@ def reset_dgcv_settings():
             "print_style": "readable",
             "force_rich_display": False,
             "simplify_singularity_ideals_by_default": True,
+            "surface_singularities_automatically": True,
             "__": dict(),
         }
     )

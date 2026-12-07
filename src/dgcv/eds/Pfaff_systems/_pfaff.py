@@ -26,7 +26,7 @@ from ..._aux._backends._display import latex as _routed_latex
 from ..._aux._backends._engine import engine_kind
 from ..._aux._backends._symbolic_router import _scalar_is_zero, function_occurrences
 from ..._aux._backends._symbolic_router import subs as _routed_subs
-from ..._aux._backends._types_and_constants import symbol
+from ..._aux._backends._types_and_constants import fast_scalar_types, symbol
 from ..._aux._utilities._config import dgcv_warning
 from ..._aux._vmf._safeguards import (
     get_dgcv_category,
@@ -35,6 +35,7 @@ from ..._aux._vmf._safeguards import (
 )
 from ..._aux.printing.printing._eds import conjugation_prefix
 from ...core.arrays import matrix_dgcv
+from ...core.arrays._matrix_linalg import _eliminate
 from ...core.base import dgcv_class
 from ...core.conversions.conversions import holToReal, realToSym, symToHol, symToReal
 from ...core.solvers import solve_dgcv
@@ -73,17 +74,27 @@ from ._coordinates import (
 )
 from ._flag import (
     _chain_data,
+    _characters,
     _combination,
+    _entry_size,
     _exact_chain_work_limit,
+    _exact_choice_work_limit,
+    _exact_coframe_mass_limit,
     _exact_polar_level,
     _ExactChainTooLarge,
     _flag_data,
     _flag_weights,
     _general_solution,
+    _no_generic_choice,
+    _numeric_chart_data,
+    _numeric_run,
     _polar,
     _polar_basis,
     _projects_onto,
+    _rank_data,
+    _sample_bound,
     _sample_runs,
+    _sample_tries,
     _sampled_run,
 )
 from ._sampling import (
@@ -111,6 +122,7 @@ from ._summary import (
 from ._util import (
     _as_list,
     _at_point,
+    _chain_simplifier,
     _dot,
     _form_is_zero,
     _free,
@@ -219,20 +231,32 @@ class PfaffSystem(dgcv_class):
         attach = None
         if get_dgcv_category(Pfaffian_forms) == "distribution":
             Pfaffian_forms = list(Pfaffian_forms.df_basis)
-        elif is_pde_input(Pfaffian_forms):
+        elif isinstance(Pfaffian_forms, jetSpace) or is_pde_input(Pfaffian_forms):
             if coordinates is not None or horizontal_forms is not None:
                 raise TypeError(
-                    "a Pfaff system built from differential equations fixes its own coordinates "
-                    "and horizontal forms"
+                    "a Pfaff system built from differential equations or a jet space fixes its own "
+                    "coordinates and horizontal forms"
                 )
-            space = jetSpace.from_equations(
-                Pfaffian_forms, dependent=dependent, parameters=parameters, coframe=coframe
-            )
-            Pfaffian_forms, coordinates, horizontal_forms, defining, divisors, _, source = (
-                space._pfaff_inputs(None, restrict)
+            if isinstance(Pfaffian_forms, jetSpace):
+                if dependent is not None or parameters is not None or coframe is not None:
+                    raise TypeError("a `jetSpace` already fixes the unknowns, parameters and coframe")
+                space = Pfaffian_forms
+            else:
+                space = jetSpace.from_equations(
+                    Pfaffian_forms, dependent=dependent, parameters=parameters, coframe=coframe
+                )
+            Pfaffian_forms, coordinates, horizontal_forms, defining, divisors, built, source = (
+                space._pfaff_inputs(None, restrict, labels, filter_horizontals_for_indep_mod_Pfaff)
             )
             coframe, parameters, _objects = None, space.parameter_symbols, space._objects
             attach = (defining, divisors, space, source)
+            if built is not None:
+                self.__dict__.update(built.__dict__)
+                self._set_horizontal_forms(
+                    self._checked_forms(horizontal_forms, strict=not self._filter_horizontals)
+                )
+                self._attach_equations(*attach)
+                return
         elif dependent is not None or restrict is not None:
             raise TypeError(
                 "`dependent` and `restrict` belong to a Pfaff system built from differential equations"
@@ -268,27 +292,46 @@ class PfaffSystem(dgcv_class):
             rows += extra
         self._given = tuple(given)
         self._rows = rows
-        subset = _independent_rows(self._rows)
-        if extra and not isinstance(labels, str):
-            labels = _closed_labels(
-                labels, len(rows) - len(extra), sources, rows, subset, len(self._columns)
-            )
-            self._labels = labels
-        self._choice = (subset, _pivot_columns([self._rows[idx] for idx in subset]))
-        self._default = self._local_coframe(*self._choice, labels)
-        if self._default.coframe is self._source and not isinstance(labels, str):
-            raise ValueError(
-                "the forms are members of their coframe, so there are no new forms to label"
-            )
         self._charts = {}
         self._flags = {}
+        self._rank_records = {}
+        self._exact_prefixes = {}
+        self._loci_not_computed = {}
         self._matrices = {}
+        self._numeric_charts = {}
+        self._curls = {}
+        self._samples = None
         self._summary_cache = {}
         self.coordinates = (
             tuple(self._columns)
             if self._source is None
             else _source_coordinates(self._source, self._parameters)
         )
+        self._point_mode = False
+        self._choice_certificate = "exact"
+        self._built_default = None
+        limit = _exact_choice_work_limit if self._source is None else None
+        try:
+            subset = _independent_rows(self._rows, limit=limit)
+            pivots = _pivot_columns([self._rows[idx] for idx in subset], limit=limit)
+        except _ExactChainTooLarge:
+            self._point_mode = True
+            subset, pivots = self._sampled_choice()
+        if self._source is None and not self._point_mode:
+            mass = sum(max(0, _entry_size(entry) - 2) for idx in subset for entry in rows[idx])
+            self._point_mode = mass > _exact_coframe_mass_limit
+        if extra and not isinstance(labels, str):
+            labels = _closed_labels(
+                labels, len(rows) - len(extra), sources, rows, subset, len(self._columns)
+            )
+            self._labels = labels
+        self._choice = (subset, pivots)
+        if not self._point_mode:
+            self._built_default = self._local_coframe(*self._choice, labels)
+            if self._built_default.coframe is self._source and not isinstance(labels, str):
+                raise ValueError(
+                    "the forms are members of their coframe, so there are no new forms to label"
+                )
         self._filter_horizontals = bool(filter_horizontals_for_indep_mod_Pfaff)
         self.horizontal_forms = ()
         self._dropped_horizontals = ()
@@ -297,6 +340,43 @@ class PfaffSystem(dgcv_class):
         )
         if attach is not None:
             self._attach_equations(*attach)
+
+    @property
+    def _default(self):
+        if self._built_default is None:
+            self._built_default = self._local_coframe(*self._choice, self._labels)
+        return self._built_default
+
+    def _sampled_choice(self):
+        rows = self._rows
+        full = min(len(rows), len(rows[0]))
+        picks = []
+        for seed in range(_sample_runs):
+            rng = random.Random(seed)
+            try:
+                numeric = self._rows_at(self._generic_point(rng))
+            except ZeroDivisionError:
+                continue
+            subset = _independent_rows(rows, numeric)
+            pick = (
+                subset,
+                _pivot_columns([rows[idx] for idx in subset], [numeric[idx] for idx in subset]),
+            )
+            if len(subset) == full:
+                self._choice_certificate = "certified"
+                return pick
+            if pick in picks:
+                break
+            picks.append(pick)
+        if not picks:
+            raise _no_generic_choice()
+        self._choice_certificate = "sampled"
+        return max(picks, key=lambda pick: len(pick[0]))
+
+    def _curl_terms(self):
+        if self._built_default is not None:
+            return self._built_default.coframe.coefficients().values()
+        return [h for idx in self._choice[0] for _, _, h in self._curl(idx)]
 
     @property
     def _functions(self):
@@ -311,7 +391,7 @@ class PfaffSystem(dgcv_class):
                     [
                         *self.defining_equations,
                         *(entry for row in self._rows for entry in row),
-                        *self._default.coframe.coefficients().values(),
+                        *self._curl_terms(),
                     ],
                     [x for x in independent if x not in reality.pairs and x not in reality.lone],
                     jets.__contains__,
@@ -446,12 +526,23 @@ class PfaffSystem(dgcv_class):
             return None, "non_real", [y for y in self.coordinates if y in non_real]
         return None, "inconclusive", None
 
+    def _system_form_names(self):
+        subset, pivots = self._choice
+        columns = self._columns
+        names = [
+            _complementary_name(columns[idx], self._reality)
+            for idx in range(len(columns))
+            if idx not in pivots
+        ]
+        return _form_labels(self._labels, [None] * len(subset), names, names)[: len(subset)]
+
     def _local_coframe(self, subset, pivots, labels):
         source, given, columns = self._source, self._given, self._columns
         rest = [idx for idx in range(len(columns)) if idx not in pivots]
         if source is None:
             kept = [None] * len(subset)
             names = [_complementary_name(columns[idx], self._reality) for idx in rest]
+            defaults = names
             images = [self._objects.form(columns[idx]) for idx in rest]
             taken = names
         else:
@@ -470,7 +561,7 @@ class PfaffSystem(dgcv_class):
         images = [given[idx] for idx in subset] + images
         if source is None:
             coframe = _coordinate_coframe(
-                names, images, columns, self._parameters, self._objects
+                names, images, columns, self._parameters, self._objects, len(subset), defaults
             )
         else:
             coframe = _rebased_coframe(source, names, images)
@@ -489,11 +580,30 @@ class PfaffSystem(dgcv_class):
     def _rows_at(self, at):
         return [[_at_point(entry, at) for entry in row] for row in self._rows]
 
-    def _chosen_at(self, at):
-        rows = self._rows_at(at)
+    def _rank_up_to(self, rows, bound):
+        if self._parameters and rows:
+            rng = random.Random(0)
+            for _ in range(2):
+                sample = {
+                    parameter: _random_rational(rng, _sample_bound) or 1
+                    for parameter in self._parameters
+                }
+                try:
+                    numeric = [[_subs(entry, sample) for entry in row] for row in rows]
+                except ZeroDivisionError:
+                    continue
+                if _rank(matrix_dgcv(numeric)) >= bound:
+                    return bound
+        return _rank(matrix_dgcv(rows))
+
+    def _choice_holds(self, rows):
         subset, pivots = self._choice
         minor = [[rows[i][j] for j in pivots] for i in subset]
-        if not minor or _rank(matrix_dgcv(minor)) == len(subset):
+        return not minor or self._rank_up_to(minor, len(subset)) == len(subset)
+
+    def _chosen_at(self, at):
+        rows = self._rows_at(at)
+        if self._choice_holds(rows):
             return self._default
         subset = _independent_rows(rows)
         pivots = _pivot_columns([rows[idx] for idx in subset])
@@ -509,15 +619,137 @@ class PfaffSystem(dgcv_class):
             self._charts[key] = self._chosen_at(at)
         return self._charts[key]
 
+    def _singular_point(self, spanned):
+        return _SingularPointError(
+            f"the point is singular for this system: the forms span {spanned} dimensions "
+            f"there, below their rank {self.Pfaff_distribution_codim()} over functions, and these numbers "
+            "are defined at regular points"
+        )
+
     def _chart(self, at=None):
         chart = self._local(at)
         if len(chart.Pfaffian_forms) < self.Pfaff_distribution_codim():
-            raise _SingularPointError(
-                f"the point is singular for this system: the forms span {len(chart.Pfaffian_forms)} dimensions "
-                f"there, below their rank {self.Pfaff_distribution_codim()} over functions, and these numbers "
-                "are defined at regular points"
-            )
+            raise self._singular_point(len(chart.Pfaffian_forms))
         return chart
+
+    def _curl(self, idx):
+        if idx not in self._curls:
+            row = self._rows[idx]
+            position = {x: j for j, x in enumerate(self._columns)}
+            partials = {}
+            for j, entry in enumerate(row):
+                if _bridges._is_number(entry):
+                    continue
+                for z in _free(entry):
+                    k = position.get(z)
+                    if k is None or k == j:
+                        continue
+                    value = diff(entry, z)
+                    if not _scalar_is_zero(value):
+                        partials[(k, j)] = value
+            is_zero = _zero_test()
+            terms = []
+            for a, b in sorted({(min(key), max(key)) for key in partials}):
+                value = partials.get((a, b), 0) - partials.get((b, a), 0)
+                if not is_zero(value):
+                    terms.append((a, b, value))
+            self._curls[idx] = terms
+        return self._curls[idx]
+
+    def _numeric_chart(self, at):
+        key = (_point_key(at), frozenset(getattr(at, "parameters", {}).items()))
+        if key not in self._numeric_charts:
+            rows = self._rows_at(at)
+            if any(_is_infinite(entry) for row in rows for entry in row):
+                raise ZeroDivisionError
+            choice = self._choice
+            if not self._choice_holds(rows):
+                subset = _independent_rows(rows)
+                if len(subset) < len(choice[0]):
+                    raise self._singular_point(len(subset))
+                choice = (subset, _pivot_columns([rows[idx] for idx in subset]))
+            subset, pivots = choice
+            rest = [j for j in range(len(self._columns)) if j not in pivots]
+            reduced = [
+                [rows[i][j] for j in pivots] + [rows[i][j] for j in rest] for i in subset
+            ]
+            _, pivot_rows, _, _ = _eliminate(
+                reduced,
+                rhs_cols=len(rest),
+                simplify_steps=True,
+                want_pivmap=True,
+                zero_test=_zero_test(),
+                simplifier=_chain_simplifier(),
+            )
+            frame = []
+            for k, column in enumerate(rest):
+                vector = {column: 1}
+                for position, pivot in enumerate(pivots):
+                    value = reduced[pivot_rows[position]][len(pivots) + k]
+                    if not _scalar_is_zero(value):
+                        vector[pivot] = -value
+                frame.append(vector)
+            f = len(rest)
+            matrices = []
+            for idx in subset:
+                terms = [(a, b, _at_point(value, at)) for a, b, value in self._curl(idx)]
+                if not terms:
+                    continue
+                matrix = matrix_dgcv.zeros(f, f)
+                for i in range(f):
+                    u = frame[i]
+                    for j in range(i + 1, f):
+                        v = frame[j]
+                        total = 0
+                        for a, b, value in terms:
+                            minor = u.get(a, 0) * v.get(b, 0) - v.get(a, 0) * u.get(b, 0)
+                            if not _scalar_is_zero(minor):
+                                total = total + value * minor
+                        if not _scalar_is_zero(total):
+                            matrix[i, j] = total
+                            matrix[j, i] = -total
+                matrices.append(matrix)
+            self._numeric_charts[key] = _numeric_chart_data(
+                (tuple(subset), tuple(pivots)), tuple(rest), tuple(frame), tuple(matrices)
+            )
+        return self._numeric_charts[key]
+
+    def _generic_samples(self):
+        if self._samples is None:
+            choice = (tuple(self._choice[0]), tuple(self._choice[1]))
+            samples = []
+            for seed in range(_sample_runs):
+                rng = random.Random(seed)
+                for _ in range(_sample_tries):
+                    point = self._generic_point(rng)
+                    try:
+                        if self._numeric_chart(point).choice == choice:
+                            samples.append(point)
+                            break
+                    except (ZeroDivisionError, _SingularPointError):
+                        continue
+                if len(samples) == 2:
+                    break
+            if not samples:
+                raise _no_generic_choice()
+            self._samples = samples
+        return self._samples
+
+    def _horizontal_rows_at(self, forms, at):
+        frame = self._numeric_chart(at).frame
+        rows = [
+            [_at_point(entry, at) for entry in row] for row in self._coordinate_rows(forms)
+        ]
+        return [
+            [sum((row[j] * value for j, value in vector.items()), 0) for vector in frame]
+            for row in rows
+        ]
+
+    def _sampled_rank(self, rows_at):
+        return max(
+            (_rank(matrix_dgcv(rows)) for rows in map(rows_at, self._generic_samples()) if rows and rows[0]),
+            default=0,
+        )
 
     def _coordinate_rows(self, forms):
         return _rows_on_fields(forms, [self._objects.field(x) for x in self._columns])
@@ -558,26 +790,38 @@ class PfaffSystem(dgcv_class):
 
     def _checked_forms(self, forms, strict=True):
         forms = tuple(_unit_atom(form) for form in _as_list(forms))
-        if (
-            strict
-            and forms
-            and _rank(matrix_dgcv(self._form_rows(forms, self._default)[0]))
-            < len(forms)
-        ):
-            raise ValueError("the forms of the projection must be independent")
+        if strict and forms:
+            if self._point_mode:
+                rows = self._coordinate_rows(forms)
+                rank = self._sampled_rank(
+                    lambda at: [[_at_point(entry, at) for entry in row] for row in rows]
+                )
+            else:
+                rank = _rank(matrix_dgcv(self._form_rows(forms, self._default)[0]))
+            if rank < len(forms):
+                raise ValueError("the forms of the projection must be independent")
         return forms
+
+    def _horizontal_rank(self, forms):
+        if self._point_mode:
+            return self._sampled_rank(lambda at: self._horizontal_rows_at(forms, at))
+        return _rank(matrix_dgcv(self._on_complementary(forms, self._default)))
+
+    def _complementary_count(self):
+        if self._source is None:
+            return len(self._columns) - len(self._choice[0])
+        return len(self._default.complementary_index)
 
     def _closed_horizontals(self, forms):
         forms = list(forms)
-        chart = self._default
-        if not forms or not chart.complementary_index or not self._closed:
+        if not forms or not self._complementary_count() or not self._closed:
             return forms
         candidates = self._forms_of(self._conjugated(self._source_rows(forms)))
-        rank = _rank(matrix_dgcv(self._on_complementary(forms, chart)))
+        rank = self._horizontal_rank(forms)
         for candidate in candidates:
             if _form_is_zero(candidate):
                 continue
-            raised = _rank(matrix_dgcv(self._on_complementary(forms + [candidate], chart)))
+            raised = self._horizontal_rank(forms + [candidate])
             if raised > rank:
                 forms.append(candidate)
                 rank = raised
@@ -589,9 +833,18 @@ class PfaffSystem(dgcv_class):
         )
         dropped = ()
         if forms and self._filter_horizontals:
-            rows = self._on_complementary(forms, self._default)
-            if not self._default.complementary_index or _rank(matrix_dgcv(rows)) < len(forms):
-                keep = self._independent_mod_Pfaff(rows)
+            if self._point_mode:
+                keeps = [
+                    self._independent_mod_Pfaff(self._horizontal_rows_at(forms, at))
+                    for at in self._generic_samples()
+                ]
+                keep = max(keeps, key=len)
+            else:
+                rows = self._on_complementary(forms, self._default)
+                keep = range(len(forms))
+                if not self._default.complementary_index or _rank(matrix_dgcv(rows)) < len(forms):
+                    keep = self._independent_mod_Pfaff(rows)
+            if len(keep) < len(forms):
                 dropped = tuple(f for idx, f in enumerate(forms) if idx not in keep)
                 forms = tuple(forms[idx] for idx in keep)
                 dgcv_warning(
@@ -639,6 +892,8 @@ class PfaffSystem(dgcv_class):
 
     @property
     def dimension(self):
+        if self._built_default is None:
+            return len(self._columns)
         return self._default.coframe.dimension
 
     @property
@@ -704,8 +959,8 @@ class PfaffSystem(dgcv_class):
     def Pfaff_distribution_codim(self, at=None):
         at = self._point(at)
         if at is None:
-            return len(self.Pfaffian_forms)
-        return _rank(matrix_dgcv(self._rows_at(at)))
+            return len(self._choice[0])
+        return self._rank_up_to(self._rows_at(at), len(self._choice[0]))
 
     def Pfaff_distribution_rank(self, at=None):
         return self.dimension - self.Pfaff_distribution_codim(at)
@@ -848,12 +1103,14 @@ class PfaffSystem(dgcv_class):
             given = _subs_forms(self._given, rules, kwargs)
             horizontal = _subs_forms(horizontal, rules, kwargs)
             if coframe is not self._source:
-                source = coframe
                 coframe = _rebased_coframe(
-                    source, [form.label for form in source.forms], source.forms
+                    coframe, [form.label for form in coframe.forms], coframe.forms, adopt=True
                 )
-                given = _on_forms(_abstract_rows(given, source), coframe.forms)
-                horizontal = _on_forms(_abstract_rows(horizontal, source), coframe.forms)
+                coframe._origin = self._source
+                given = _on_forms(_abstract_rows(given, self._source), coframe.forms)
+                horizontal = _on_forms(
+                    _abstract_rows(horizontal, self._source), coframe.forms
+                )
         system = PfaffSystem(
             given,
             coframe=coframe,
@@ -928,13 +1185,18 @@ class PfaffSystem(dgcv_class):
     def __str__(self):
         return self.__repr__()
 
+    def _shown_forms(self):
+        if self._built_default is None:
+            return _fresh_atoms(self._system_form_names())
+        return self.Pfaffian_forms
+
     def __repr__(self):
-        head = ", ".join(str(f) for f in self.Pfaffian_forms) or "0"
+        head = ", ".join(str(f) for f in self._shown_forms()) or "0"
         return f"PfaffSystem({head} = 0)"
 
     def _latex(self, printer=None, raw=True, **kwargs):
         body = (
-            ", ".join(_routed_latex(f) + " = 0" for f in self.Pfaffian_forms) or "0 = 0"
+            ", ".join(_routed_latex(f) + " = 0" for f in self._shown_forms()) or "0 = 0"
         )
         return r"\left\{" + body + r"\right\}"
 
@@ -979,21 +1241,25 @@ class PfaffSystem(dgcv_class):
             for _, _, value in chart.structure_pairs(form)
         )
 
+    @staticmethod
+    def _built_structure_matrices(chart, at):
+        f = len(chart.complementary_forms)
+        is_zero = _zero_test()
+        out = []
+        for form in chart.Pfaffian_forms:
+            matrix = matrix_dgcv.zeros(f, f)
+            for i, j, value in chart.structure_pairs(form, at):
+                if is_zero(value):
+                    continue
+                matrix[i, j] = value
+                matrix[j, i] = -value
+            out.append(matrix)
+        return out
+
     def _structure_matrices(self, chart, at):
         key = _point_key(at)
         if key not in self._matrices:
-            f = len(chart.complementary_forms)
-            is_zero = _zero_test()
-            out = []
-            for form in chart.Pfaffian_forms:
-                matrix = matrix_dgcv.zeros(f, f)
-                for i, j, value in chart.structure_pairs(form, at):
-                    if is_zero(value):
-                        continue
-                    matrix[i, j] = value
-                    matrix[j, i] = -value
-                out.append(matrix)
-            self._matrices[key] = out
+            self._matrices[key] = self._built_structure_matrices(chart, at)
         return self._matrices[key]
 
     def structure_coefficients_on_annihilator(self, at=None):
@@ -1115,32 +1381,186 @@ class PfaffSystem(dgcv_class):
         vectors = self._subspace(N, chart, at)
         return self._integral(vectors, self._structure_matrices(chart, at))
 
-    def _chain(self, chart, at):
+    def _exact_levels(self, chart, at):
         f = len(chart.complementary_index)
         flag, ranks, divisors = [], [], []
         if f == 0:
-            return _chain_data(flag, ranks, divisors, ())
+            return flag, ranks, divisors, True
         matrices = self._structure_matrices(chart, at)
-        generic = self._flags.get(None) if at is not None else None
+        generic = None
+        if at is not None:
+            generic = self._flags.get(None) or self._rank_records.get(None)
         exact_levels = None if generic is None else generic.exact_levels
         vector = _combination([_unit(f, k) for k in range(f)], "t_1_")
         while True:
             if exact_levels is not None and len(flag) >= exact_levels:
-                return self._sampled_chain(matrices, f, flag, ranks, divisors)
+                return flag, ranks, divisors, False
             polar = _polar(matrices, flag + [vector], f)
             try:
                 rank, divs, rows, pivot_rows = _exact_polar_level(
                     polar, _exact_chain_work_limit
                 )
             except _ExactChainTooLarge:
-                return self._sampled_chain(matrices, f, flag, ranks, divisors)
+                return flag, ranks, divisors, False
             flag.append(vector)
             p = len(flag)
             ranks.append(rank)
             divisors.extend(divs)
             if rank >= f - p or p >= f:
-                return _chain_data(flag, ranks, divisors, ())
+                return flag, ranks, divisors, True
             vector = _general_solution(rows, pivot_rows, _symbols(f"t_{p + 1}_", f))
+
+    def _exact_prefix(self, chart, at):
+        key = _point_key(at)
+        if key not in self._exact_prefixes:
+            self._exact_prefixes[key] = self._exact_levels(chart, at)
+        return self._exact_prefixes[key]
+
+    def _chain(self, chart, at):
+        flag, ranks, divisors, complete = self._exact_prefix(chart, at)
+        if complete:
+            return _chain_data(list(flag), list(ranks), list(divisors), ())
+        f = len(chart.complementary_index)
+        return self._sampled_chain(
+            self._structure_matrices(chart, at), f, flag, ranks, divisors
+        )
+
+    def _generic_point(self, rng):
+        reality = self._reality
+        pairs = reality.pairs if reality.closed else {}
+        for _ in range(_sample_tries):
+            values = _random_values(rng, _sample_bound, self.coordinates, pairs)
+            if not any(_scalar_is_zero(value) for value in values.values()):
+                break
+        drawn = {}
+        if self._independent_variables:
+            functions, occurring = self._functions
+            drawn = {
+                occurrence: _random_rational(rng, _sample_bound)
+                for (key, _), occurrence in occurring.items()
+                if functions[key][3]
+            }
+        point = _point_values(values) if not drawn else self._point(values | drawn)
+        point.parameters = {
+            parameter: _random_rational(rng, _sample_bound) or 1 for parameter in self._parameters
+        }
+        return point
+
+    def _point_matrices(self, point):
+        if self._built_default is None:
+            numeric = self._numeric_chart(point)
+            if numeric.choice != (tuple(self._choice[0]), tuple(self._choice[1])):
+                return None
+            return numeric.matrices
+        if not self._choice_holds(self._rows_at(point)):
+            return None
+        matrices = self._built_structure_matrices(self._default, point)
+        f = len(self._default.complementary_index)
+        if any(_is_infinite(m[i, j]) for m in matrices for i in range(f) for j in range(i)):
+            return None
+        return matrices
+
+    def _point_run(self, f, exact_ranks, rng):
+        for _ in range(_sample_tries):
+            point = self._generic_point(rng)
+            try:
+                matrices = self._point_matrices(point)
+                if matrices is None:
+                    continue
+                flag, ranks = _numeric_run(matrices, f, rng)
+            except (ZeroDivisionError, _SingularPointError):
+                continue
+            if ranks[: len(exact_ranks)] != list(exact_ranks):
+                continue
+            return tuple(ranks), point, tuple(flag)
+        raise _no_generic_choice()
+
+    def _agreeing_runs(self, run):
+        runs = []
+        for seed in range(_sample_runs):
+            new = run(random.Random(seed))
+            agreeing = [other for other in runs if other[0] == new[0]]
+            runs.append(new)
+            if agreeing:
+                return agreeing[0], new
+        dgcv_warning(
+            f"the polar system ranks of {_sample_runs} randomly sampled integral flags disagree; "
+            "the largest ranks are reported"
+        )
+        best = max(other[0] for other in runs)
+        return tuple(other for other in runs if other[0] == best)
+
+    def _point_sampled_ranks(self, chart, exact_ranks, divisors):
+        f = len(self._columns) - len(self._choice[0])
+        if f == 0:
+            return _rank_data(chart, (), (), None, (), 0)
+        kept = self._agreeing_runs(lambda rng: self._point_run(f, exact_ranks, rng))
+        ranks = kept[0][0]
+        self._record_flag_loci(divisors, len(ranks), f, len(exact_ranks))
+        return _rank_data(
+            chart=chart,
+            polar_ranks=ranks,
+            characters=_characters(ranks),
+            genre=len(ranks) or None,
+            singularities=tuple(_singular_factors(divisors)),
+            exact_levels=len(exact_ranks),
+            points=tuple(run[1:] for run in kept),
+        )
+
+    def _record_flag_loci(self, divisors, levels, f, exact_levels):
+        flag_symbols = [w for p in range(1, levels + 2) for w in _symbols(f"t_{p}_", f)]
+        self._record_singularities(
+            "integral_flag", _loci_from_divisors(divisors, flag_symbols)
+        )
+        if exact_levels is not None and exact_levels < levels:
+            self._loci_not_computed["integral_flag"] = tuple(
+                range(exact_levels + 1, levels + 1)
+            )
+        else:
+            self._loci_not_computed.pop("integral_flag", None)
+
+    def _ranks_at(self, at):
+        numeric = self._numeric_chart(at)
+        f = len(numeric.rest)
+        if f == 0:
+            return _rank_data(None, (), (), None, (), 0)
+
+        def run(rng):
+            flag, ranks = _numeric_run(numeric.matrices, f, rng)
+            return tuple(ranks), at, tuple(flag)
+
+        kept = self._agreeing_runs(run)
+        ranks = kept[0][0]
+        return _rank_data(
+            chart=None,
+            polar_ranks=ranks,
+            characters=_characters(ranks),
+            genre=len(ranks) or None,
+            singularities=(),
+            exact_levels=0,
+            points=tuple(other[1:] for other in kept),
+        )
+
+    def _ranks(self, at=None):
+        at = self._point(at)
+        key = _point_key(at)
+        if key in self._flags:
+            return self._flags[key]
+        if key not in self._rank_records:
+            if self._point_mode:
+                if at is None:
+                    self._rank_records[key] = self._point_sampled_ranks(None, (), ())
+                else:
+                    self._rank_records[key] = self._ranks_at(at)
+                return self._rank_records[key]
+            if at is not None or self._source is not None:
+                return self._warm_caches(at)
+            chart = self._chart(at)
+            _, ranks, divisors, complete = self._exact_prefix(chart, at)
+            if complete:
+                return self._warm_caches(at)
+            self._rank_records[key] = self._point_sampled_ranks(chart, ranks, divisors)
+        return self._rank_records[key]
 
     @staticmethod
     def _sampled_chain(matrices, f, exact_flag, exact_ranks, exact_divisors):
@@ -1169,19 +1589,20 @@ class PfaffSystem(dgcv_class):
             data = self._chain(chart, at)
             vectors, ranks, divisors = data.vectors, data.ranks, data.divisors
             f = len(chart.complementary_index)
-            flag_symbols = [
-                w for p in range(1, len(vectors) + 2) for w in _symbols(f"t_{p}_", f)
-            ]
             if at is None:
-                self._record_singularities(
-                    "integral_flag", _loci_from_divisors(divisors, flag_symbols)
-                )
+                self._record_flag_loci(divisors, len(vectors), f, data.exact_levels)
+                sampled = self._rank_records.pop(key, None)
+                if sampled is not None and sampled.polar_ranks != tuple(ranks):
+                    dgcv_warning(
+                        f"the polar system ranks of {_sample_runs} randomly sampled integral flags disagree; "
+                        "the largest ranks are reported"
+                    )
+            self._exact_prefixes.pop(key, None)
             self._flags[key] = _flag_data(
                 chart=chart,
                 vectors=tuple(vectors),
                 polar_ranks=tuple(ranks),
-                characters=tuple(ranks[:1])
-                + tuple(ranks[q] - ranks[q - 1] for q in range(1, len(ranks))),
+                characters=_characters(ranks),
                 genre=len(ranks) or None,
                 singularities=tuple(_singular_factors(divisors)),
                 weights=tuple(_flag_weights(vectors, f)),
@@ -1191,19 +1612,19 @@ class PfaffSystem(dgcv_class):
         return self._flags[key]
 
     def characters(self, at=None):
-        return self._warm_caches(at).characters
+        return self._ranks(at).characters
 
     def polar_ranks(self, at=None):
-        return self._warm_caches(at).polar_ranks
+        return self._ranks(at).polar_ranks
 
     def genre(self, at=None):
-        return self._warm_caches(at).genre
+        return self._ranks(at).genre
 
     def integral_flag(self, at=None):
         return [list(subspace) for subspace in self._warm_caches(at).flag]
 
     def integral_flag_singularities(self, at=None):
-        return list(self._warm_caches(at).singularities)
+        return list(self._ranks(at).singularities)
 
     def summary(
         self,
@@ -1322,18 +1743,39 @@ class PfaffSystem(dgcv_class):
             raise TypeError(
                 "no horizontal forms: pass them as `horizontal_forms`, or build the system with them"
             )
-        data = self._warm_caches(at)
+        data = self._ranks(at)
         chart = data.chart
         n = len(forms)
+        if chart is None:
+            located = [
+                (self._horizontal_rows_at(forms, point), flag) for point, flag in data.points
+            ]
+            if all(_rank(matrix_dgcv(rows)) < n for rows, _ in located if rows and rows[0]):
+                return "the horizontal forms are dependent on the distribution"
+            if data.genre < n:
+                return f"the genre {data.genre} is smaller than {n}"
+            for rows, flag in located:
+                projection = [[_dot(h, v) for v in flag[:n]] for h in rows]
+                if _projects_onto(projection, n, ()):
+                    return None
+            return f"no {n}-dimensional horizontal ordinary subspace"
         rows = [[_at_point(entry, at) for entry in row] for row in self._on_complementary(forms, chart)]
         if not chart.complementary_index or _rank(matrix_dgcv(rows)) < n:
             return "the horizontal forms are dependent on the distribution"
         if data.genre < n:
             return f"the genre {data.genre} is smaller than {n}"
-        projection = [[_dot(h, v) for v in data.vectors[:n]] for h in rows]
-        if not _projects_onto(projection, n, data.weights):
-            return f"no {n}-dimensional horizontal ordinary subspace"
-        return None
+        if isinstance(data, _rank_data):
+            flags = [
+                ([[_at_point(entry, point) for entry in row] for row in rows], vectors, ())
+                for point, vectors in data.points
+            ]
+        else:
+            flags = [(rows, data.vectors, data.weights)]
+        for rows_there, vectors, weights in flags:
+            projection = [[_dot(h, v) for v in vectors[:n]] for h in rows_there]
+            if _projects_onto(projection, n, weights):
+                return None
+        return f"no {n}-dimensional horizontal ordinary subspace"
 
 
 def _hol_to_real(expr, **kwargs):
@@ -1479,17 +1921,23 @@ def _subs_source(source, rules, coordinates, kwargs):
     slots = source._slots()
     if not set(rules) & (set(source.free_symbols) | _slot_symbols(slots)):
         return source
-    equations = source.subs(rules, **kwargs).structure_equations
+    substituted = source.subs(rules, **kwargs)
+    new = dict(zip(source.forms, substituted.forms))
     for name in ("frame", "coordinate_forms"):
         if slots[name] is not None:
             slots[name] = tuple(_subs_forms(slots[name], rules))
     slots["potentials"] = {
-        form: _routed_subs(value, rules) for form, value in slots["potentials"].items()
+        new[form]: _routed_subs(value, rules) for form, value in slots["potentials"].items()
     }
     slots["parameters"] = _substituted_parameters(
         set(slots["parameters"] or ()), rules, coordinates
     )
-    return abstract_coframe(source.forms, equations, source.min_conj_rules, **slots)
+    return abstract_coframe(
+        substituted.forms,
+        dict(substituted.structure_equations),
+        source.min_conj_rules,
+        **slots,
+    )
 
 
 def _source_coframe(forms, coframe):
@@ -1593,24 +2041,45 @@ def _columns_numbers_first(rows):
     )
 
 
-def _independent_rows(rows):
+def _pivots_within(rows, limit):
+    if limit is None:
+        return matrix_dgcv(rows).pivot_columns(simplify_steps=True, zero_test=_zero_test())
+    work_rows = [list(row) for row in rows]
+    fast = fast_scalar_types()
+    inner = _zero_test()
+    work = [0]
+
+    def test(value):
+        work[0] += max(0, _entry_size(value) - 2)
+        if work[0] > limit:
+            raise _ExactChainTooLarge
+        return inner(value)
+
+    _, _, pivots, _ = _eliminate(
+        work_rows,
+        simplify_steps=True,
+        fast_only=all(isinstance(entry, fast) for row in work_rows for entry in row),
+        want_pivmap=True,
+        zero_test=test,
+    )
+    return pivots
+
+
+def _independent_rows(rows, numeric=None, limit=None):
     if not rows:
         return []
     order = sorted(range(len(rows)), key=lambda idx: not _vanishes_nowhere(rows[idx]))
-    transposed = [[rows[i][j] for i in order] for j in _columns_numbers_first(rows)]
-    pivots = matrix_dgcv(transposed).pivot_columns(
-        simplify_steps=True, zero_test=_zero_test()
-    )
-    return sorted(order[k] for k in pivots)
+    values = rows if numeric is None else numeric
+    transposed = [[values[i][j] for i in order] for j in _columns_numbers_first(rows)]
+    return sorted(order[k] for k in _pivots_within(transposed, limit))
 
 
-def _pivot_columns(rows):
+def _pivot_columns(rows, numeric=None, limit=None):
     if not rows:
         return []
     order = _columns_numbers_first(rows)
-    pivots = matrix_dgcv([[row[idx] for idx in order] for row in rows]).pivot_columns(
-        simplify_steps=True, zero_test=_zero_test()
-    )
+    values = rows if numeric is None else numeric
+    pivots = _pivots_within([[row[idx] for idx in order] for row in values], limit)
     return sorted(order[k] for k in pivots)
 
 
@@ -1663,11 +2132,11 @@ def _fresh_atoms(names):
     return [abstract_differential_form_atom(1, 1, label=name) for name in names]
 
 
-def _owned_coframe(atoms, coefficients, **slots):
+def _owned_coframe(atoms, coefficients, owned=None, **slots):
     coframe = abstract_coframe(
         atoms, {atom: abstract_differential_form([]) for atom in atoms}, **slots
     )
-    coframe._own()
+    coframe._own(owned)
     terms = {}
     for (i, j, k), value in coefficients.items():
         terms.setdefault(atoms[k], []).append(value * atoms[i] * atoms[j])
@@ -1681,10 +2150,13 @@ def _owned_coframe(atoms, coefficients, **slots):
     return coframe
 
 
-def _coordinate_coframe(names, images, coordinates, parameters, objects):
+def _coordinate_coframe(names, images, coordinates, parameters, objects, count, defaults):
     images = tuple(images)
     frame = tuple(objects.frame(images, coordinates))
-    atoms = _fresh_atoms(names)
+    atoms = _fresh_atoms(names[:count]) + [
+        abstract_differential_form_atom(1, 1, label=name, _namespace=("coordinate", default))
+        for name, default in zip(names[count:], defaults)
+    ]
     return _owned_coframe(
         atoms,
         objects.structure(images, frame, parameters),
@@ -1695,17 +2167,23 @@ def _coordinate_coframe(names, images, coordinates, parameters, objects):
     )
 
 
-def _rebased_coframe(source, names, images):
+def _rebased_coframe(source, names, images, adopt=False):
+    kept = [_member_label(image, source) is not None for image in images]
+    atoms = [
+        source.forms[source.forms.index(image)] if member else _fresh_atoms([name])[0]
+        for name, image, member in zip(names, images, kept)
+    ]
     rebased = transform_coframe(
-        source, images, new_coframe_basis=_fresh_atoms(names), label=None
+        source, images, new_coframe_basis=atoms, label=None, with_conjugates=False
     )
     position = {form: idx for idx, form in enumerate(rebased.forms)}
     return _owned_coframe(
-        _fresh_atoms(names),
+        atoms,
         {
             (position[a], position[b], position[c]): value
             for (a, b, c), value in rebased.coefficients().items()
         },
+        owned=None if adopt else [atom for atom, member in zip(atoms, kept) if not member],
         frame=rebased.dual_frame_in_coordinates,
         coordinate_forms=rebased.forms_in_coordinates,
         parameters=rebased.parameters,

@@ -180,6 +180,13 @@ def _sage_operators():
 
 
 def _sage_rational(sage, v):
+    if isinstance(v, (float, complex)):
+        return None
+    try:
+        if not v.parent().is_exact():
+            return None
+    except Exception:
+        pass
     try:
         return int(sage.ZZ(v))
     except Exception:
@@ -209,7 +216,13 @@ def _sage_number(sage, v):
     try:
         value = float(v)
     except Exception:
-        raise _unsupported(type(v).__name__) from None
+        try:
+            value = complex(v)
+        except Exception:
+            raise _unsupported(type(v).__name__) from None
+        if not (math.isfinite(value.real) and math.isfinite(value.imag)):
+            raise _not_finite(v)
+        return ("add", value.real, ("mul", value.imag, I))
 
     if not math.isfinite(value):
         raise _not_finite(v)

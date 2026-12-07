@@ -39,7 +39,12 @@ __all__ = ["coordinate_map"]
 # -----------------------------------------------------------------------------
 class coordinate_map(dgcv_class):
     def __init__(
-        self, coordinates1, coordinates2, coordinate_formulas, holomorphic=None
+        self,
+        coordinates1,
+        coordinates2,
+        coordinate_formulas,
+        holomorphic=None,
+        parameters=None,
     ):
         if not all(
             isinstance(j, (list, tuple))
@@ -106,10 +111,15 @@ class coordinate_map(dgcv_class):
             data = vmf_lookup(var, path=True, system_index=True)
             path = data.get("path")
             sysl = path[1] if path else None
-            idx_transforms[idx] = {"label": sysl, "idx": data.get("system_index")}
+            idx_transforms[idx] = {
+                "label": sysl,
+                "idx": data.get("system_index") if path else var,
+            }
         self._idx_transforms = idx_transforms
         self.domain_dimension = len(self.domain)
         self.range_dimension = len(self.range)
+        self.parameters = set(parameters or ())
+        self._singularities = {}
 
         self._JacobianMatrix = None
         self._domain_frame_image = None
@@ -120,6 +130,7 @@ class coordinate_map(dgcv_class):
     def _eval_simplify(self, **kwargs):
         self.coordinate_formulas = [simplify(f, **kwargs) for f in self.coordinate_formulas]
         self._JacobianMatrix = None
+        self._domain_frame_image = None
         return self
 
     def _repr_latex_(self, raw: bool = False, **kwargs):
@@ -194,10 +205,6 @@ class coordinate_map(dgcv_class):
             vtype = vmf_lookup(var)["sub_type"]
             if vtype:
                 formatting.add(vtype)
-            else:
-                raise TypeError(
-                    "`coordinate_map` was given coordinates containing variables that were not initialized in the dgcv variable management framework (VMF). Use variable creation functions like `createVariables` to initialize variables while automatically registering them in the VMF."
-                )
         reals, holos = (
             ("real" in formatting or "imag" in formatting),
             ("holo" in formatting or "anti" in formatting),
@@ -240,65 +247,13 @@ class coordinate_map(dgcv_class):
             ]
         return sum(vf_list)
 
+    def _substitute(self, obj):
+        return subs(obj, self.substitution_dict)
+
     def pull_back(self, tf):
         if get_dgcv_category(tf) == "tensor_field":
-            hp = tf.homogeneous_parts
-            if len(hp) > 1:
-                return sum(self.pull_back(tf_arg) for tf_arg in hp)
-
-            vf_basis = self.domain_frame_image
-            valence = tuple(tf.valence)
-            if not all(val == 0 for val in valence):
-                raise ValueError(
-                    "coordinate_map.pull_back only operates on covariant tensor fields, e.g., differential forms."
-                )
-
-            def entry_rule(iT):
-                argumentList = [vf_basis[iT[j]] for j in range(len(iT))]
-                return tf(*argumentList)
-
-            deg = tf.total_degree
-            dimension = len(self.domain)
-
-            def generate_indices(degree, dimension, shape, min_index=0):
-                def incr(idx):
-                    return (
-                        idx
-                        if shape == "symmetric"
-                        else idx + 1
-                        if shape == "skew"
-                        else 0
-                    )
-
-                if degree == 1:
-                    return [(i,) for i in range(min_index, dimension)]
-                else:
-                    return [
-                        (i,) + t
-                        for i in range(min_index, dimension)
-                        for t in generate_indices(degree - 1, dimension, shape, incr(i))
-                    ]
-
-            def new_key(idxs):
-                t1, t2 = [], []
-                for idx in idxs:
-                    id_data = self._idx_transforms[idx]
-                    t1.append(id_data["idx"])
-                    t2.append(id_data["label"])
-                return tuple(t1) + valence + tuple(t2)
-
-            sparse_data = {
-                new_key(indices): entry_rule(indices)
-                for indices in generate_indices(
-                    deg, dimension, getattr(tf, "data_shape", "general")
-                )
-            }
-            return tf.__class__(
-                coeff_dict=sparse_data,
-                data_shape=tf.data_shape,
-                _simplifyKW=tf._simplifyKW,
-                parameters=tf.parameters,
-            )
+            parameters = set(tf.parameters) | self.parameters
+            return self._pull_back(self._substitute(tf), parameters)
 
         if isinstance(tf, metricClass):
             return metricClass(self.pull_back(tf.SymTensorField))
@@ -312,9 +267,70 @@ class coordinate_map(dgcv_class):
             "`coordinate_map.pull_back` received an unsupported object type."
         )
 
+    def _pull_back(self, tf, parameters):
+        hp = tf.homogeneous_parts
+        if len(hp) > 1:
+            return sum(self._pull_back(tf_arg, parameters) for tf_arg in hp)
+
+        vf_basis = self.domain_frame_image
+        valence = tuple(tf.valence)
+        if not all(val == 0 for val in valence):
+            raise ValueError(
+                "coordinate_map.pull_back only operates on covariant tensor fields, e.g., differential forms."
+            )
+
+        def entry_rule(iT):
+            argumentList = [vf_basis[iT[j]] for j in range(len(iT))]
+            return tf(*argumentList)
+
+        deg = tf.total_degree
+        dimension = len(self.domain)
+
+        def generate_indices(degree, dimension, shape, min_index=0):
+            def incr(idx):
+                return (
+                    idx
+                    if shape == "symmetric"
+                    else idx + 1
+                    if shape == "skew"
+                    else 0
+                )
+
+            if degree == 1:
+                return [(i,) for i in range(min_index, dimension)]
+            else:
+                return [
+                    (i,) + t
+                    for i in range(min_index, dimension)
+                    for t in generate_indices(degree - 1, dimension, shape, incr(i))
+                ]
+
+        def new_key(idxs):
+            t1, t2 = [], []
+            for idx in idxs:
+                id_data = self._idx_transforms[idx]
+                t1.append(id_data["idx"])
+                t2.append(id_data["label"])
+            return tuple(t1) + valence + tuple(t2)
+
+        sparse_data = {
+            new_key(indices): entry_rule(indices)
+            for indices in generate_indices(
+                deg, dimension, getattr(tf, "data_shape", "general")
+            )
+        }
+        pulled = tf.__class__(
+            coeff_dict=sparse_data,
+            data_shape=tf.data_shape,
+            _simplifyKW=tf._simplifyKW,
+            parameters=parameters,
+        )
+        pulled.parameters = set(parameters)
+        return pulled
+
     @property
     def substitution_dict(self):
         return {var: value for var, value in zip(self.range, self.coordinate_formulas)}
 
     def __call__(self, other):
-        return subs(other, self.substitution_dict)
+        return self._substitute(other)

@@ -339,7 +339,7 @@ def _dgcv_linsolve(
     allow_underdetermined_solution=True,
 ):
     if not processed_eqns:
-        out = [{v: 0 for v in system_vars}]
+        out = [{v: v for v in system_vars}]
         return (out, []) if return_divisors else out
 
     vars_ = tuple(system_vars)

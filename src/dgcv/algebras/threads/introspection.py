@@ -1236,7 +1236,11 @@ def center(
     format_as_subalgebra=True,
 ):
     if surface_singularities is None:
-        surface_singularities = True if target_alg._parameters else False
+        surface_singularities = False
+        if target_alg._parameters:
+            surface_singularities = get_dgcv_settings_registry().get(
+                "surface_singularities_automatically", True
+            )
 
     if target_alg._center_cache is None:
         dim_bound = target_alg.dimension

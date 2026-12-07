@@ -45,7 +45,11 @@ from ._atoms import (
     zero_form_atom,
 )
 from ._coframes import _potential_name, abstract_coframe
-from ._forms import abstract_differential_form, abstract_differential_form_atom
+from ._forms import (
+    _is_single_form,
+    abstract_differential_form,
+    abstract_differential_form_atom,
+)
 from ._roles import REAL_IMPLYING_ASSUMPTIONS, parse_assumptions
 from ._vectors import abstract_frame
 
@@ -306,7 +310,7 @@ def createZeroForm(
 
 
 def _potential_target(form, coframe, declared, index_set, labels, real, independence):
-    if not isinstance(form, abstract_differential_form_atom) or form.degree != 1:
+    if not _is_single_form(form) or form.degree != 1:
         raise TypeError("`differential` must be a basis 1-form of a registered coframe")
     owner = form.primary_coframe
     if owner is None:
@@ -632,6 +636,7 @@ def _DFFactory(
     _doNotUpdateVar=None,
     remove_guardrails=None,
     return_obj=False,
+    mint_conjugate=True,
 ):
     """
     Initializes abstract_DF_atom systems, registers them in the VMF,
@@ -693,7 +698,7 @@ def _DFFactory(
     family_relatives = {}
     conjugates = {}
     for atom in family_values:
-        if assumeReal:
+        if assumeReal or not mint_conjugate:
             family_relatives[atom.label] = (atom, atom)  # Self-conjugate if real
         else:
             conj_atom = atom._eval_conjugate()
@@ -730,13 +735,22 @@ def _DFFactory(
     out = {"original": label_value}
     update_working_namespace_k_v(label, label_value)
     update_working_namespace(zip(family_names, family_values))
-    if assumeReal is not True:
+    if assumeReal is not True and mint_conjugate:
         cl_value = tuple(conjugates.values())
         out["conjugated"] = cl_value if family_type == "tuple" else cl_value[0]
         update_working_namespace_k_v(f"{pref}{label}", cl_value)
     update_working_namespace(conjugates)
     if return_obj:
         return out
+
+
+def _pair_registered_forms(first, second):
+    atoms = get_variable_registry()["eds"]["atoms"]
+    for form, partner in ((first, second), (second, first)):
+        entry = atoms.get(form.label)
+        if entry is not None:
+            entry["family_relatives"][form.label] = (form, partner)
+        form._gen._partner = partner._gen
 
 
 def _prefix_labels(prefix, n):

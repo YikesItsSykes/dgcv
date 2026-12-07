@@ -18,19 +18,110 @@ Licensed under the Apache License, Version 2.0
 SPDX-License-Identifier: Apache-2.0
 """
 
-from .._aux._backends._symbolic_router import _scalar_is_zero
+from .._aux._backends._symbolic_router import (
+    _scalar_is_zero,
+    is_zero_knowing_zero_is_expected,
+)
+from .._aux._backends._symbolic_router import conjugate as _routed_conjugate
 from .._aux._backends._types_and_constants import _disposable_symbols
-from .._aux._vmf._safeguards import create_key, validate_creator_labels, validate_label
+from .._aux._utilities._config import dgcv_warning
+from .._aux._vmf._safeguards import (
+    create_key,
+    creator_label_check_enabled,
+    get_dgcv_category,
+    validate_creator_labels,
+    validate_label,
+)
 from . import _bridges
 from ._calculus import extDer
 from ._coframes import abstract_coframe
-from ._creators import _DFFactory, _register_coframe, _register_frame, _register_primary
+from ._creators import (
+    _DFFactory,
+    _pair_registered_forms,
+    _register_coframe,
+    _register_frame,
+    _register_primary,
+)
 from ._forms import (
     abstract_differential_form,
     abstract_differential_form_atom,
     abstract_differential_form_monomial,
 )
 from ._vectors import abstract_frame
+
+_form_types = (
+    abstract_differential_form,
+    abstract_differential_form_monomial,
+    abstract_differential_form_atom,
+)
+
+
+def _combined(row, forms):
+    terms = [c * form for c, form in zip(row, forms) if not _scalar_is_zero(c)]
+    return sum(terms[1:], terms[0]) if terms else abstract_differential_form([])
+
+
+def _row(form, forms):
+    if not hasattr(form, "coefficient"):
+        return [0] * len(forms)
+    return [form.coefficient(old) for old in forms]
+
+
+def _conjugated(original, value):
+    if not hasattr(value, "coefficient"):
+        return _routed_conjugate(value)
+    conj = original.conj_rules
+    row = _row(value, original.forms)
+    return _combined(
+        [_routed_conjugate(c) for c in row],
+        [original.forms[conj[k]] for k in range(len(row))],
+    )
+
+
+def _closed_rules(original, rules):
+    forms = original.forms
+    conj = original.conj_rules
+    out = dict(rules)
+    settled = set()
+    for index, form in enumerate(forms):
+        partner = conj[index]
+        if partner == index:
+            continue
+        if form not in rules:
+            if forms[partner] not in rules:
+                settled.add(frozenset((index, partner)))
+            continue
+        if forms[partner] in rules:
+            continue
+        out[forms[partner]] = _conjugated(original, rules[form])
+        settled.add(frozenset((index, partner)))
+    return out, settled
+
+
+def _conjugate_rows(original, first, second):
+    conj = original.conj_rules
+    return all(
+        is_zero_knowing_zero_is_expected(_routed_conjugate(c) - second[conj[k]])
+        for k, c in enumerate(first)
+    )
+
+
+def _carried_pairs(original, new_basis, settled, caller):
+    kept = {}
+    rows = {}
+    for i, j in original.min_conj_rules.items():
+        if frozenset((i, j)) not in settled:
+            for index in (i, j):
+                if index not in rows:
+                    rows[index] = _row(new_basis[index], original.forms)
+            if not _conjugate_rows(original, rows[i], rows[j]):
+                dgcv_warning(
+                    f"`{caller}`: the conjugate pairing of {original.forms[i]} and {original.forms[j]} was not "
+                    "carried over because their new forms could not be verified to be conjugates."
+                )
+                continue
+        kept[i] = j
+    return kept
 
 
 def transform_coframe(
@@ -42,45 +133,59 @@ def transform_coframe(
     label=None,
     frame_labels=None,
     frame_label=None,
+    with_conjugates=True,
+    register_in_vmf=False,
+    _caller="transform_coframe",
 ):
-    if min_conj_rules is None:
-        min_conj_rules = {}
-    if frame_labels is not None:
-        if label is None:
-            raise TypeError("`frame_labels` registers the dual frame, which needs the new coframe's `label`")
-        frame_labels = [str(name) for name in frame_labels]
-        if len(frame_labels) != len(original_coframe.forms):
-            raise ValueError(
-                f"the dual frame needs {len(original_coframe.forms)} labels; received {len(frame_labels)}"
-            )
-        if frame_label is None:
-            frame_label = f"{label}_frame"
-        validate_creator_labels("eds_frames", (frame_label,), frame_labels)
     original_basis = original_coframe.forms
+    dimension = len(original_basis)
+    register = register_in_vmf is True
+    if label is not None and not register:
+        dgcv_warning(
+            "`transform_coframe` received `label` without `register_in_vmf=True`, so the new coframe was not "
+            "registered."
+        )
+        label = None
+    if register and label is None:
+        label = "CF_" + create_key()
+    if frame_labels is not None:
+        frame_labels = [str(name) for name in frame_labels]
+        if len(frame_labels) != dimension:
+            raise ValueError(
+                f"the dual frame needs {dimension} labels; received {len(frame_labels)}"
+            )
+        if register:
+            if frame_label is None:
+                frame_label = f"{label}_frame"
+            validate_creator_labels("eds_frames", (frame_label,), frame_labels)
+    if (
+        new_coframe_labels is None
+        and isinstance(new_coframe_basis, (list, tuple))
+        and new_coframe_basis
+        and all(isinstance(term, str) for term in new_coframe_basis)
+    ):
+        new_coframe_labels, new_coframe_basis = new_coframe_basis, None
+    minted = False
     if new_coframe_basis is None:
-        if (
+        if new_coframe_labels is None:
+            new_coframe_basis = list(original_basis)
+        elif (
             isinstance(new_coframe_labels, (list, tuple))
             and all(isinstance(term, str) for term in new_coframe_labels)
-            and len(new_coframe_labels) == len(original_basis)
+            and len(new_coframe_labels) == dimension
         ):
-            if label is None:
-                new_coframe_basis = [
-                    abstract_differential_form_atom(1, 1, label=term) for term in new_coframe_labels
-                ]
-            else:
-                new_coframe_basis = [
-                    _DFFactory(term, 1, return_obj=True)["original"]
-                    for term in new_coframe_labels
-                ]
+            minted = True
         else:
             raise ValueError(
                 "`transform_coframe` must either be given a list of DF objects for `new_coframe_basis` or a list of string labels for `new_coframe_labels` from which to create a new basis."
             )
-    elif len(new_coframe_basis) != len(original_basis):
+    elif len(new_coframe_basis) != dimension:
         raise ValueError(
-            f"If provided, the `new_coframe_basis` list given to `transform_coframe` must match the original coframe's basis size. In this case the list had length {len(new_coframe_basis)} while {len(original_basis)} was expected."
+            f"If provided, the `new_coframe_basis` list given to `transform_coframe` must match the original coframe's basis size. In this case the list had length {len(new_coframe_basis)} while {dimension} was expected."
         )
 
+    close = with_conjugates and min_conj_rules is None
+    settled = set()
     if (
         isinstance(transformations, (list, tuple))
         and all(isinstance(term, (list, tuple)) for term in transformations)
@@ -88,26 +193,56 @@ def transform_coframe(
     ):
         transformations = {term[0]: term[1] for term in transformations}
     if isinstance(transformations, dict):
+        if close:
+            transformations, settled = _closed_rules(original_coframe, transformations)
         new_basis = tuple([df.subs(transformations) for df in original_basis])
+    elif get_dgcv_category(transformations) == "array" and len(getattr(transformations, "shape", ())) == 2:
+        size = transformations.shape[0]
+        if transformations.shape[1] != size or size > dimension:
+            raise ValueError(
+                "A matrix given to `transform_coframe` must be square and no larger than the coframe."
+            )
+        rules = {
+            original_basis[i]: _combined(
+                [transformations[i, j] for j in range(size)], original_basis[:size]
+            )
+            for i in range(size)
+        }
+        if close:
+            rules, settled = _closed_rules(original_coframe, rules)
+        new_basis = tuple(rules.get(form, form) for form in original_basis)
     elif (
         isinstance(transformations, (list, tuple))
-        and all(
-            isinstance(term, (abstract_differential_form, abstract_differential_form_monomial, abstract_differential_form_atom))
-            for term in transformations
-        )
-        and len(transformations) == len(original_basis)
-        and min_conj_rules == {}
+        and all(isinstance(term, _form_types) for term in transformations)
+        and len(transformations) == dimension
     ):
-        new_basis = transformations
+        new_basis = tuple(transformations)
     else:
-        if not min_conj_rules:
-            raise TypeError(
-                f"transformation rules given to `transform_coframe` must be either a dictionary (or dict-like list of pairs) whose keys belong to the old coframe basis and whose values are the new DF they transform to, or a list of new DF with proper length expressed in terms of the old basis: not {transformations}"
-            )
+        raise TypeError(
+            f"transformation rules given to `transform_coframe` must be either a dictionary (or dict-like list of pairs) whose keys belong to the old coframe basis and whose values are the new DF they transform to, or a list of new DF with proper length expressed in terms of the old basis, or a square `matrix_dgcv` no larger than the coframe: not {transformations}"
+        )
+    if min_conj_rules is None:
+        min_conj_rules = (
+            _carried_pairs(original_coframe, new_basis, settled, _caller) if close else {}
+        )
+    if minted:
+        if register:
+            paired = {}
+            if creator_label_check_enabled():
+                paired = min_conj_rules
+            partnered = set(paired) | set(paired.values())
+            new_coframe_basis = [
+                _DFFactory(term, 1, return_obj=True, mint_conjugate=index not in partnered)[
+                    "original"
+                ]
+                for index, term in enumerate(new_coframe_labels)
+            ]
+            for i, j in paired.items():
+                _pair_registered_forms(new_coframe_basis[i], new_coframe_basis[j])
         else:
-            raise TypeError(
-                f"If providing `min_conj_rules`, transformation rules given to `transform_coframe` must be a dictionary (or dict-like list of pairs) whose keys belong to the old coframe basis and whose values are the new DF they transform to expressed in terms of the old basis: not {transformations}"
-            )
+            new_coframe_basis = [
+                abstract_differential_form_atom(1, 1, label=term) for term in new_coframe_labels
+            ]
     new_basis_squares = []
     new_basis_squares_labels = []
     for j, el1 in enumerate(new_basis):
@@ -176,7 +311,7 @@ def transform_coframe(
         potentials=potentials,
         potential_index=potential_index,
     )
-    if label is not None:
+    if register:
         label = validate_label(label)
         _register_coframe(
             label, new_coframe, [form.label for form in new_coframe_basis], [], None
@@ -187,4 +322,9 @@ def transform_coframe(
             frame = abstract_frame(new_coframe, frame_labels, frame_label)
             new_coframe._abstract_frame = frame
             _register_frame(frame_label, frame, frame_labels)
+    else:
+        if minted and creator_label_check_enabled():
+            new_coframe._own()
+        if frame_labels is not None:
+            new_coframe._abstract_frame = abstract_frame(new_coframe, frame_labels, frame_label)
     return new_coframe

@@ -1,7 +1,11 @@
 import numbers
 import re
 
-from ._string_processing import _format_label_with_hi_low, label_tex_parts
+from ._string_processing import (
+    _format_label_with_hi_low,
+    _strip_decorations,
+    label_tex_parts,
+)
 from ..._utilities._config import get_dgcv_settings_registry
 
 
@@ -65,9 +69,10 @@ def ext_der_str(string, order):
 
 def bar_label_latex(label):
     base, conjugated = split_conjugation_prefix(label)
-    match = re.search(r"(\d+)$", base)
-    if match and "_" not in base:
-        base = base[: match.start(1)] + "__" + match.group(1)
+    stem = _strip_decorations(base)[0]
+    match = re.search(r"(\d+)$", stem)
+    if match and "_" not in stem:
+        base = base[: len(base) - len(match.group(1))] + "__" + match.group(1)
     tex = _format_label_with_hi_low(base)
     if not conjugated:
         return tex

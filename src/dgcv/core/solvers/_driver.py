@@ -1,12 +1,12 @@
 from ..._aux._backends._engine import engine_capability, engine_kind, engine_module
 from ..._aux._backends._polynomials import expr_union_primitives
 from ..._aux._backends._symbolic_router import get_free_symbols, simplify
-from ..._aux._backends._types_and_constants import expr_numeric_types
 from ..._aux._utilities._config import dgcv_warning, get_dgcv_settings_registry
+from ..._aux._utilities._in_development import in_development
 from ..._aux._vmf.vmf import order_coordinates
 from ._linsolve import _dgcv_linsolve, _sage_engine_linsolve
 from ._normalization import _equations_preprocessing, normalize_equations_and_vars
-from ._predicates import _as_zero_expr, _is_zero_after_simplify
+from ._predicates import _as_zero_expr, _is_zero, _is_zero_after_simplify
 from ._solution_shapes import (
     _engine_solve_to_dicts,
     _linsolve_to_dicts,
@@ -143,19 +143,6 @@ def solve_dgcv(
     def _log(*a):
         if print_solve_stats:
             print("[solve_dgcv]", *a)
-
-    if isinstance(eqns, (list, tuple)) and len(eqns) == 0:
-        if preprocess_only:
-            if isinstance(vars_to_solve, (list, tuple)):
-                return [], list(vars_to_solve)
-            return [], [] if vars_to_solve is None else [vars_to_solve]
-        if isinstance(vars_to_solve, (list, tuple)):
-            out = [{var: var for var in vars_to_solve}]
-        elif isinstance(vars_to_solve, expr_numeric_types()):
-            out = [{vars_to_solve: vars_to_solve}]
-        else:
-            out = [dict()]
-        return (out, []) if return_divisors else out
 
     eqns, vars_to_solve = normalize_equations_and_vars(eqns, vars_to_solve)
     processed_eqns, system_vars, extra_vars, bridge = _equations_preprocessing(
@@ -326,6 +313,21 @@ def solve_dgcv(
             if isinstance(sol, dict)
         ]
 
+    def _run_polynomial_solve():
+        nonlocal preformatted_solutions, divisors
+        if curate_format and _uncovered():
+            preformatted_solutions = []
+            divisors = list(_uncovered())
+            return
+        solve = in_development(
+            "polynomial_solve",
+            "Solving nonlinear systems with dgcv's builtin engine",
+            "Install sympy or sage to solve this system.",
+        )
+        preformatted_solutions, divisors = solve(
+            list(processed_eqns), list(system_vars), return_divisors=return_divisors
+        )
+
     def _run_engine_solve():
         nonlocal preformatted_solutions, engine_solve_failed, divisors
         if curate_format and _uncovered():
@@ -349,7 +351,12 @@ def solve_dgcv(
             "'linear_parametric', or 'solve'."
         )
 
-    if engine_kind() == "builtin":
+    if not processed_eqns or (
+        curate_format
+        and all(type(eq) is not bool and _is_zero(eq) for eq in processed_eqns)
+    ):
+        preformatted_solutions = [{var: var for var in system_vars}]
+    elif engine_kind() == "builtin":
         secondary_kind = engine_capability("secondary_kind")
         if method == "solve" and secondary_kind() is not None:
             _run_secondary_solve()
@@ -358,8 +365,9 @@ def solve_dgcv(
                 _run_custom_linsolve_body()
             except NotImplementedError:
                 if secondary_kind() is None:
-                    raise
-                _run_secondary_solve()
+                    _run_polynomial_solve()
+                else:
+                    _run_secondary_solve()
     elif method in _LINEAR_METHODS:
         prefer_engine_first = (
             method == "linear_parametric"

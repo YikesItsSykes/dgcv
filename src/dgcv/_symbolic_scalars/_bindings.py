@@ -318,6 +318,12 @@ def _subs_rf(rf, data):
         if leaf in data:
             mapping[g] = _subs_value(data[leaf])
         elif isinstance(leaf, _CompoundLeaf):
+            own = leaf._subs_data
+            if own is not None:
+                image = own(data, _subs_rf)
+                if image is not None:
+                    mapping[g] = image
+                continue
             new_args = []
             changed = False
             for a in leaf.args:

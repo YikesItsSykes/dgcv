@@ -27,6 +27,7 @@ from ...._aux._vmf.vmf import vmf_lookup
 from ...base import dgcv_class
 from ...conversions.conversions import allToHol, allToReal, allToSym
 from .general import tensor_field_class
+from .general.workers import _is_scalar_coeff_dict
 
 
 class vector_field_class(tensor_field_class):
@@ -133,7 +134,7 @@ class vector_field_class(tensor_field_class):
         cache = getattr(self, "_vf_cache", None)
         if cache is not None:
             return cache
-        if self._is_scalar_coeff_dict(self.coeff_dict):
+        if _is_scalar_coeff_dict(self.coeff_dict):
             self._vf_cache = (tuple(), [])
             return self._vf_cache
 

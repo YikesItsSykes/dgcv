@@ -59,6 +59,7 @@ def _build_rows(eqns, gids):
     seen = set()
     rows = []
     numeric = True
+    inexact = False
 
     def _compound(g):
         cp = compound.get(g)
@@ -79,7 +80,7 @@ def _build_rows(eqns, gids):
         if not num:
             continue
         if _poly.p_has_float(num) or _poly.p_has_float(den):
-            return None, False
+            inexact = True
         if not _poly.p_is_const(den):
             for g in _poly.p_gens(den):
                 if g in col_of or _compound(g):
@@ -106,9 +107,11 @@ def _build_rows(eqns, gids):
             target[tuple(rest)] = c
         if not coeffs:
             if const:
-                return _INCONSISTENT, False
+                return (None if inexact else _INCONSISTENT), False
             continue
         rows.append((coeffs, _poly.p_neg(const)))
+    if inexact:
+        return None, False
     if not numeric:
         for g in seen:
             leaf = _poly.gen_leaf(g)

@@ -56,7 +56,11 @@ def _ldc(
         target_alg._derived_subalg_cache = None
         target_alg._derived_subalg_lazy_cache = None
     if surface_singularities is None:
-        surface_singularities = True if target_alg._parameters else False
+        surface_singularities = False
+        if target_alg._parameters:
+            surface_singularities = get_dgcv_settings_registry().get(
+                "surface_singularities_automatically", True
+            )
     surface_singularities = bool(surface_singularities)
     if surface_singularities:
         sing = []

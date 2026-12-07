@@ -49,7 +49,12 @@ from .introspection import (
     satisfies_jacobi_identity,
 )
 from .ld import _ldc
-from .report_components import _alg_name_latex, _levi_terse
+from .report_components import (
+    _alg_name_latex,
+    _levi_terse,
+    _likely_spurious_sources,
+    _singularity_sources,
+)
 from .reporting import _summary_render_plain, _summary_render_rich
 from .vs_thread import _vector_space_methods
 
@@ -582,6 +587,21 @@ class _algebra_methods(_vector_space_methods):
                 **kwargs,
             )
         return _levi_terse(self)
+
+    _singularity_source_labels = dict(_singularity_sources + _likely_spurious_sources)
+
+    def _detect_singularities(self, comprehensive=False):
+        settings = get_dgcv_settings_registry()
+        automatic = settings.get("surface_singularities_automatically", True)
+        settings["surface_singularities_automatically"] = True
+        try:
+            _summary_warm_caches(
+                self,
+                subAlg=get_dgcv_category(self) == "subalgebra",
+                full=comprehensive,
+            )
+        finally:
+            settings["surface_singularities_automatically"] = automatic
 
     def center(
         self,

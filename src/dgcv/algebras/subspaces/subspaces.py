@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from ..._aux._backends._symbolic_router import _scalar_is_zero
 from ..._aux._backends._types_and_constants import symbol
-from ..._aux._utilities._config import dgcv_warning
+from ..._aux._utilities._config import dgcv_warning, get_dgcv_settings_registry
 from ..._aux._utilities._misc import linear_combination
 from ..._aux._vmf._safeguards import get_dgcv_category, retrieve_passkey
 from ...core.arrays import matrix_dgcv
@@ -24,7 +24,6 @@ class algebra_subspace_class(_vector_space_methods, dgcv_class):
         simplify_basis=False,
         **kwargs,
     ):
-        # From former __new__: validate inputs and compute subspace attributes
         if not isinstance(basis, (list, tuple)):
             raise TypeError(
                 "algebra_subspace_class expects first argument to a be a list or tuple of algebra_element_class instances"
@@ -191,7 +190,9 @@ class algebra_subspace_class(_vector_space_methods, dgcv_class):
             is True.
         """
         if surface_singularities is None and self._parameters:
-            surface_singularities = True
+            surface_singularities = get_dgcv_settings_registry().get(
+                "surface_singularities_automatically", True
+            )
         cached = self._is_subalgebra
         if isinstance(cached, dict):
             if return_structure_data is True:

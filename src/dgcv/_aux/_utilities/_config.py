@@ -316,6 +316,7 @@ dgcv_settings_registry = {
     "DEBUG": False,
     "force_rich_display": False,
     "simplify_singularity_ideals_by_default": True,
+    "surface_singularities_automatically": True,
     "forgo_CAS_provenance_pruning": False,
     "forgo_builtin_probabilistic_shortcuts": False,
     "secondary_time_budget": None,
@@ -328,6 +329,7 @@ dgcv_settings_registry = {
     "_conjugate_registered_variables": True,
     "_conjugate_standard_symbols": True,
     "_semicolon_derivative_indices": True,
+    "_formal_engine_symbols": True,
     "_exceptional_cartan_basis": "coweights",
     "__": dict(),
 }

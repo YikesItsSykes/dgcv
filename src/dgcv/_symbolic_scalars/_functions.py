@@ -5,6 +5,7 @@
 import cmath
 import math
 import numbers
+import threading
 from fractions import Fraction
 
 from .._aux._backends._types_and_constants import to_active_engine
@@ -202,13 +203,31 @@ def _arg_tex(base):
     return nf_latex(nf_from_base(base))
 
 
+_arg_texts = {}
+
+
 def _arg_str(base):
-    if isinstance(base, tuple):
+    if not isinstance(base, tuple):
+        return str(base)
+    thread = threading.get_ident()
+    texts = _arg_texts.get(thread)
+    if texts is None:
+        _arg_texts[thread] = {}
+        try:
+            return _arg_str(base)
+        finally:
+            del _arg_texts[thread]
+    try:
+        held = texts.get(base)
+    except TypeError:
         return str(zero_form_class(base))
-    return str(base)
+    if held is None:
+        held = texts[base] = str(zero_form_class(base))
+    return held
 
 
 _declared_markers = {}
+_SHOWS_ARGUMENTS = "shows_arguments"
 
 
 def _declaration(markers):
@@ -331,7 +350,7 @@ class FunctionAtom(_CompoundLeaf):
         return head
 
     def _arguments_latex(self):
-        if _verbose_labels() and self.args:
+        if self.args and (_SHOWS_ARGUMENTS in self._markers or _verbose_labels()):
             return "\\left(" + ", ".join(_arg_tex(a) for a in self.args) + "\\right)"
         return ""
 
@@ -664,7 +683,9 @@ class FunctionHead:
     _dgcv_class_check = retrieve_passkey()
     _dgcv_category = "function"
 
-    def __init__(self, label, real=False, deriv_style="subscript"):
+    def __init__(
+        self, label, real=False, deriv_style="subscript", _display_arguments=False
+    ):
         if deriv_style not in ("subscript", "partial"):
             raise ValueError(
                 f"builtin engine: `deriv_style` is 'subscript' or 'partial', received {deriv_style!r}"
@@ -676,13 +697,16 @@ class FunctionHead:
             markers.add("real")
         if deriv_style == "partial":
             markers.add("partial_style")
-        self._markers = frozenset(markers)
+        asked = frozenset(markers)
+        if _display_arguments:
+            markers.add(_SHOWS_ARGUMENTS)
 
-        declared = _declared_markers.setdefault(self.label, self._markers)
-        if declared != self._markers:
+        declared = _declared_markers.setdefault(self.label, frozenset(markers))
+        if declared - {_SHOWS_ARGUMENTS} != asked:
             raise ValueError(
-                f"builtin engine: the function `{self.label}` is already declared with {_declaration(declared)} and cannot be declared again with {_declaration(self._markers)}"
+                f"builtin engine: the function `{self.label}` is already declared with {_declaration(declared)} and cannot be declared again with {_declaration(asked)}"
             )
+        self._markers = declared
 
         self.__name__ = self.label
 
@@ -1029,6 +1053,41 @@ def _factor_integer(n):
     return out
 
 
+_SMALL_PRIME_BOUND = 2000
+_small_primes = []
+
+
+def _small_prime_factors(n):
+    if not _small_primes:
+        sieve = bytearray([1]) * _SMALL_PRIME_BOUND
+        for k in range(2, _SMALL_PRIME_BOUND):
+            if sieve[k]:
+                _small_primes.append(k)
+                sieve[k * k :: k] = bytes(len(range(k * k, _SMALL_PRIME_BOUND, k)))
+    out = {}
+    for p in _small_primes:
+        if p * p > n:
+            break
+        while n % p == 0:
+            n //= p
+            out[p] = out.get(p, 0) + 1
+    if 1 < n < _SMALL_PRIME_BOUND * _SMALL_PRIME_BOUND:
+        out[n] = out.get(n, 0) + 1
+        n = 1
+    return out, n
+
+
+def _unfactored_radical(n, q):
+    if q == 1:
+        return rf_number(n)
+    for e in range(q, 1, -1):
+        if q % e == 0:
+            root = _integer_root(n, e)
+            if root**e == n:
+                return _unfactored_radical(root, q // e)
+    return _radical_leaf(rf_number(n), q)
+
+
 def _log_rational(v):
     if v < 0:
         inner = _log_rational(-v)
@@ -1275,16 +1334,14 @@ def _radical_const(r, q):
     a, b = r.numerator, r.denominator
     fa = _factor_integer(a)
     fb = _factor_integer(b)
-    if fa is None or fb is None:
-        n = a * b ** (q - 1)
-        root = _integer_root(n, q)
-        if root**q == n:
-            return rf_number(Fraction(root, b))
-        return rf_number(Fraction(1, b)) * _radical_leaf(rf_number(n), q)
-
-    for p, e in fb.items():
-        fa[p] = fa.get(p, 0) + e * (q - 1)
     out = rf_number(Fraction(1, b))
+    if fa is None or fb is None:
+        fa, rest = _small_prime_factors(a * b ** (q - 1))
+        if rest > 1:
+            out = out * _unfactored_radical(rest, q)
+    else:
+        for p, e in fb.items():
+            fa[p] = fa.get(p, 0) + e * (q - 1)
     for p in sorted(fa):
         whole, e = divmod(fa[p], q)
         if whole:

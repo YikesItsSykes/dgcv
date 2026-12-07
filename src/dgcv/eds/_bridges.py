@@ -30,7 +30,7 @@ from .._aux._backends._symbolic_router import simplify as _routed_simplify
 from .._aux._backends._types_and_constants import imag_unit, rational
 from .._aux._utilities._config import dgcv_warning
 from .._aux._vmf._safeguards import get_dgcv_category, query_dgcv_categories
-from .._aux._vmf.vmf import vmf_lookup
+from .._aux._vmf.vmf import is_parameter, vmf_lookup
 from ..core.solvers import solve_dgcv
 from ..core.vector_fields_and_differential_forms import (
     exteriorDerivative,
@@ -41,12 +41,17 @@ from ..core.vector_fields_and_differential_forms._solver_support import _local_u
 from ..core.vector_fields_and_differential_forms._vmf_frames import (
     _infer_coordinate_space_from_objs,
 )
-from ._atoms import zero_form_atom
+from ._atoms import _independent_of_form, zero_form_atom
 
 
-def _as_parameters(parameters):
+def _as_parameters(parameters, objs=()):
     if parameters is None:
-        return frozenset()
+        return frozenset(
+            symbol
+            for obj in objs
+            for symbol in (get_free_symbols(obj) or ())
+            if is_parameter(symbol)
+        )
     if isinstance(parameters, (list, tuple, set, frozenset)):
         return frozenset(parameters)
     return frozenset([parameters])
@@ -105,7 +110,7 @@ def validate_lists(forms, frame, init_dimension, dimension):
 def coordinate_slots(forms, frame, parameters, dimension, init_dimension, min_conj_rules):
     forms = _as_sequence(forms, "forms")
     frame = _as_sequence(frame, "frame")
-    parameters = _as_parameters(parameters)
+    parameters = _as_parameters(parameters, (forms or []) + (frame or []))
     if forms is None and frame is None:
         raise TypeError(
             "a coordinate coframe needs `forms` (coordinate 1-forms), `frame` (their dual vector fields) or both"
@@ -233,13 +238,27 @@ def _is_number(value):
     return isinstance(value, numbers.Number) or not get_free_symbols(value)
 
 
+def _constant_scalar(value, parameters):
+    if _is_number(value):
+        return True
+    return all(
+        symbol in parameters or is_parameter(symbol) for symbol in get_free_symbols(value)
+    )
+
+
+def _constant_on(value, source):
+    if _is_number(value):
+        return True
+    return all(_is_parameter(symbol, source) for symbol in get_free_symbols(value))
+
+
 def _coordinate_potential(form, parameters):
     spaces = getattr(form, "_variable_spaces", None) or {}
     coefficients = []
     coordinates = []
     for key, value in form.coeff_dict.items():
         coordinate = spaces[key[-1]][key[0]]
-        if coordinate in parameters or not _is_number(value):
+        if coordinate in parameters or not _constant_scalar(value, parameters):
             return None
         coefficients.append(value)
         coordinates.append(coordinate)
@@ -318,7 +337,9 @@ def transformed_potentials(original, forms, new_basis):
     potentials = {}
     for form, row in zip(forms, matrix):
         terms = [(c, original.forms[j]) for j, c in enumerate(row) if not _scalar_is_zero(c)]
-        if terms and all(_is_number(c) and old in original.potentials for c, old in terms):
+        if terms and all(
+            _constant_on(c, original) and old in original.potentials for c, old in terms
+        ):
             if len(terms) == 1 and _scalar_is_zero(terms[0][0] - 1):
                 potentials[form] = original.potentials[terms[0][1]]
             else:
@@ -330,17 +351,11 @@ def transformed_potentials(original, forms, new_basis):
 
 def _independent_of(atom, forms):
     rules = getattr(atom, "coframe_independants", None) or {}
-    for form in forms:
-        if not any(
-            form in cf.forms and cf.forms.index(form) in indices
-            for cf, indices in rules.items()
-        ):
-            return False
-    return True
+    return all(_independent_of_form(rules, form) for form in forms)
 
 
 def _is_parameter(symbol, source):
-    if symbol in source.parameters:
+    if symbol in source.parameters or is_parameter(symbol):
         return True
     return isinstance(symbol, zero_form_atom) and _independent_of(symbol, source.forms)
 
@@ -411,7 +426,9 @@ def real_basis(coframe):
         rules[bar] = -(half * (imu * (theta - bar)))
         labels[source] = f"Re_{theta.label}"
         labels[target] = f"Im_{theta.label}"
-    return transform_coframe(coframe, rules, new_coframe_labels=labels, label=None)
+    return transform_coframe(
+        coframe, rules, new_coframe_labels=labels, label=None, with_conjugates=False
+    )
 
 
 def maurer_cartan_coefficients(algebra):

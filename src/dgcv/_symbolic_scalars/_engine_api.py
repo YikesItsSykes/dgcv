@@ -8,9 +8,15 @@ import numbers
 from fractions import Fraction
 
 from .._aux._backends._types_and_constants import is_builtin_scalar
+from .._aux._utilities._in_development import garden_capabilities
 from ..eds._atoms import zero_form_atom, zeroFormAtom
 from ..eds._constants import PI, E, I, named_constant
-from ..eds._zero_forms import _builtin_unsupported, abstract_ZF, zero_form_class
+from ..eds._zero_forms import (
+    _as_leaf,
+    _builtin_unsupported,
+    abstract_ZF,
+    zero_form_class,
+)
 from . import _bindings, _poly
 from ._foreign import from_foreign
 from ._functions import FunctionHead, elementary, float_value, radical
@@ -23,10 +29,10 @@ from ._probes import basis_pick
 from ._rewrite import _TIER_KINDS, zero_by_exp
 from ._secondary import (
     groebner_with_secondary,
-    integrate,
     secondary_kind,
     solve_with_secondary,
 )
+from ._secondary import integrate as _secondary_integrate
 from ._span_field import span_field
 from ._vector_fields import _apply_dependence, _builtin_apply, _builtin_apply_complex
 
@@ -100,6 +106,22 @@ dgcv_capabilities = {
     "zero_by_exp": zero_by_exp,
     "needs_zero_by_exp": lambda expr: needs_zero_by_exp(expr),
 }
+dgcv_capabilities.update(garden_capabilities())
+
+
+def integrate(expr, *args, **kwargs):
+    integrate_builtin = dgcv_capabilities.get("integrate_builtin")
+    if (
+        integrate_builtin is None
+        or len(args) != 1
+        or kwargs
+        or not isinstance(_as_leaf(args[0]), zero_form_atom)
+    ):
+        return _secondary_integrate(expr, *args, **kwargs)
+    value, closed = integrate_builtin(expr, args[0])
+    if closed or secondary_kind() is None:
+        return value
+    return _secondary_integrate(expr, *args, **kwargs)
 
 
 def needs_zero_by_exp(expr):
