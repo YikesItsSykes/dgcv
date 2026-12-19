@@ -13,6 +13,7 @@ from ..._aux._vmf.vmf import vmf_lookup
 from ..combinatorics.combinatorics import chooseOp
 from ..conversions.conversions import allToReal
 from ..solvers import solve_dgcv
+from ..solvers._predicates import _is_free_unknown
 from .decomposition import _extract_basis_over_number_field
 
 
@@ -287,7 +288,7 @@ def annihilator(
 
     general_solution = _apply_sol(general, sol)
 
-    free_vars = [u for u in vars_list if str(sol.get(u, u)) == str(u)]
+    free_vars = [u for u in vars_list if _is_free_unknown(sol.get(u, u), u)]
 
     if not free_vars:
         if polynomial_bases:

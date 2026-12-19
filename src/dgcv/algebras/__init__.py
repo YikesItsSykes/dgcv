@@ -22,7 +22,7 @@ SPDX-License-Identifier: Apache-2.0
 """
 
 from .aec import algebra_element_class
-from .algebra_tools import intersection
+from .algebra_tools import centralizer, intersection, normalizer
 from .algebras import algebra_class, killingForm
 from .composition.composites import vector_space_endomorphisms
 from .creators import createAlgebra, createSimpleLieAlgebra
@@ -43,9 +43,11 @@ __all__ = [
     "algebra_element_class",
     "algebra_subspace_class",
     "algebraDataFromMatRep",
+    "centralizer",
     "intersection",
     "killingForm",
     "linear_representation",
+    "normalizer",
     "vector_space_endomorphisms",
     # secondary
     "createAlgebra",

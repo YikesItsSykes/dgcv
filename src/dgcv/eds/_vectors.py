@@ -718,6 +718,7 @@ def annihilator(forms, frame=None, **kwargs):
             variables.append(unknowns[index[key[0]]])
         eqns.append(zip_sum(scalars, variables))
     from ..core.solvers import solve_dgcv
+    from ..core.solvers._predicates import _is_free_unknown
 
     sols = solve_dgcv(
         eqns, unknowns, method="linsolve", pass_to_symbolic_engine=False, simplify_result=False
@@ -725,7 +726,7 @@ def annihilator(forms, frame=None, **kwargs):
     if not sols:
         return []
     sol = sols[0]
-    free = [u for u in unknowns if str(sol.get(u, u)) == str(u)]
+    free = [u for u in unknowns if _is_free_unknown(sol.get(u, u), u)]
     if not free:
         return []
     general = abstract_vector_field(frame, {idx: sol.get(u, u) for idx, u in enumerate(unknowns)})

@@ -35,15 +35,29 @@ limitations under the License.
 # -----------------------------------------------------------------------------
 from typing import Sequence
 
+from ..._aux._backends._calculus import diff
+from ..._aux._backends._polynomials import (
+    PolyBackendError,
+    expr_union_primitives,
+    extract_polynomial_coeffs,
+)
 from ..._aux._backends._symbolic_router import _scalar_is_zero, get_free_symbols, subs
-from ..._aux._backends._types_and_constants import check_dgcv_scalar, symbol
-from ..._aux._utilities._config import dgcv_warning
+from ..._aux._backends._types_and_constants import (
+    _disposable_symbols,
+    check_dgcv_scalar,
+    symbol,
+)
+from ..._aux._utilities._config import dgcv_warning, get_dgcv_settings_registry
 from ..._aux._utilities._misc import linear_combination, zip_sum
-from ..._aux._vmf._safeguards import create_key, get_dgcv_category
-from ..._aux._vmf.vmf import first_available_label, vmf_lookup
+from ..._aux._vmf._safeguards import (
+    create_key,
+    get_dgcv_category,
+    query_dgcv_categories,
+)
+from ..._aux._vmf.vmf import first_available_label, order_coordinates, vmf_lookup
 from ...core.arrays import _as_matrix_dgcv, array_dgcv, freeze_matrix, matrix_dgcv
 from ...core.combinatorics.combinatorics import Baker_Campbell_Hausdorff
-from ...core.dgcv_core import createVariables, wedge
+from ...core.dgcv_core import VF_bracket, createVariables, wedge
 from ...core.morphisms import homomorphism
 from ...core.solvers import solve_dgcv
 from ...core.vector_fields_and_differential_forms import coordinate_vector_field
@@ -57,6 +71,7 @@ from ..threads import _extract_basis, adjointRepresentation, killingForm
 __all__ = [
     "adjointRepresentation",
     "build_linear_representation",
+    "centralizer",
     "derivations",
     "derived_subalgebra",
     "generate_subalgebra",
@@ -65,6 +80,7 @@ __all__ = [
     "Levi_decomposition",
     "multiply",
     "new_graded_algebra_from_old",
+    "normalizer",
     "quotient_by_ideal",
     "span",
     "vector_field_representation",
@@ -874,3 +890,264 @@ def find_simple_subalgebras(
         simplify_singularities=simplify_singularities,
         force_heavy_solve=force_heavy_solve,
     )
+
+
+_ALGEBRA_ELEMENTS = {"algebra_element", "subalgebra_element"}
+_ALGEBRA_SPACES = {"algebra", "subalgebra", "algebra_subspace"}
+
+
+def _is_vector_field(obj):
+    return query_dgcv_categories(obj, {"vector_field"})
+
+
+def centralizer(
+    target,
+    ambient=None,
+    parameters=None,
+    surface_singularities: bool = False,
+):
+    return _bracket_subspace(
+        target, ambient, parameters, surface_singularities, "centralizer"
+    )
+
+
+def normalizer(
+    target,
+    ambient=None,
+    parameters=None,
+    surface_singularities: bool = False,
+):
+    return _bracket_subspace(
+        target, ambient, parameters, surface_singularities, "normalizer"
+    )
+
+
+def _bracket_subspace(target, ambient, parameters, surface_singularities, name):
+    if parameters is None:
+        parameters = set()
+    elif isinstance(parameters, (list, tuple, set)):
+        parameters = set(parameters)
+    else:
+        parameters = {parameters}
+    parent = None
+    if isinstance(target, (list, tuple)):
+        targets = list(target)
+    elif get_dgcv_category(target) in _ALGEBRA_SPACES:
+        targets = [elem.ambient_rep for elem in target.basis]
+        parent = target.ambient
+    else:
+        targets = [target]
+    fields = []
+    if isinstance(ambient, (list, tuple)) and all(_is_vector_field(y) for y in ambient):
+        fields = list(ambient)
+    if all(_is_vector_field(x) for x in targets) and (
+        targets or (parent is None and fields)
+    ):
+        return _vector_field_bracket_subspace(
+            targets, fields, parameters, surface_singularities, name
+        )
+    if all(get_dgcv_category(x) in _ALGEBRA_ELEMENTS for x in targets):
+        if parent is None and targets:
+            alg = targets[0].algebra
+            parent = alg if all(x.algebra is alg for x in targets) else alg.ambient
+        return _algebra_bracket_subspace(
+            targets, parent, ambient, parameters, surface_singularities, name
+        )
+    raise TypeError(
+        f"`{name}` expects an algebra element or subspace, or a vector field."
+    )
+
+
+def _algebra_bracket_subspace(
+    targets, parent, ambient, parameters, surface_singularities, name
+):
+    ambient_category = get_dgcv_category(ambient)
+    if ambient is None:
+        spanners = list(parent.basis) if parent is not None else []
+    elif ambient_category in _ALGEBRA_SPACES:
+        spanners = list(ambient.basis)
+    elif isinstance(ambient, (list, tuple)) and all(
+        get_dgcv_category(y) in _ALGEBRA_ELEMENTS for y in ambient
+    ):
+        spanners = list(ambient)
+    else:
+        spanners = []
+    host = parent
+    elems = targets + spanners
+    if elems:
+        host = elems[0].algebra
+        if any(x.algebra is not host for x in elems):
+            host = host.ambient
+            targets = [x.ambient_rep for x in targets]
+            spanners = [x.ambient_rep for x in spanners]
+    if host is None:
+        return ([], []) if surface_singularities else []
+    basis, divisors = [], []
+    if spanners:
+        gene, variables = linear_combination(spanners, _disposable=True)
+        if name == "normalizer":
+            targets = list(host.filter_independent_elements(targets))
+        eqns = [gene * t for t in targets]
+        if not host.is_skew_symmetric():
+            eqns += [t * gene for t in targets]
+        slack = []
+        if name == "normalizer":
+            for idx, product in enumerate(eqns):
+                multipliers = _disposable_symbols(create_key("m"), len(targets))
+                eqns[idx] = product - zip_sum(multipliers, targets)
+                slack += multipliers
+        unknowns = list(variables) + slack
+        sol, divisors = _kernel_solve(eqns, unknowns, surface_singularities, name)
+        basis = [
+            zip_sum(coeffs[: len(spanners)], spanners)
+            for coeffs in _kernel_coefficients(sol, unknowns)
+        ]
+    result = None
+    if ambient is None or ambient_category in {"algebra", "subalgebra"}:
+        try:
+            result = host.subalgebra(basis, span_warning=False)
+        except TypeError:
+            pass
+    if result is None:
+        result = host.subspace(basis, span_warning=False)
+    if not surface_singularities:
+        return result
+    loci = _parameter_loci(divisors, parameters)
+    result._singularities[name] = loci
+    return result, loci
+
+
+def _vector_field_bracket_subspace(
+    targets, fields, parameters, surface_singularities, name
+):
+    if not fields:
+        return ([], []) if surface_singularities else []
+    coordinates = set()
+    for field in targets + fields:
+        for atoms in field._variable_spaces.values():
+            coordinates.update(atoms)
+    coordinates -= parameters
+    if name == "normalizer":
+        targets = _independent_fields(targets, coordinates, name)
+    unknowns = _disposable_symbols(create_key("c"), len(fields))
+    slack, exprs = [], []
+    for x in targets:
+        combo = zip_sum(unknowns, [VF_bracket(x, y) for y in fields])
+        if name == "normalizer":
+            multipliers = _disposable_symbols(create_key("m"), len(targets))
+            combo = combo - zip_sum(multipliers, targets)
+            slack += multipliers
+        exprs += [e for e in combo.__dgcv_zero_obstr__[0] if not _scalar_is_zero(e)]
+    sol, divisors = _constant_coefficient_solution(
+        exprs, unknowns + slack, coordinates, surface_singularities, name
+    )
+    basis = []
+    for coeffs in _kernel_coefficients(sol, unknowns + slack):
+        terms = [(c, y) for c, y in zip(coeffs, fields) if not _scalar_is_zero(c)]
+        basis.append(zip_sum(*zip(*terms)))
+    if not surface_singularities:
+        return basis
+    return basis, _parameter_loci(divisors, parameters, coordinates)
+
+
+def _independent_fields(fields, coordinates, name):
+    unknowns = _disposable_symbols(create_key("k"), len(fields))
+    exprs = []
+    if fields:
+        relation = zip_sum(unknowns, fields)
+        exprs = [e for e in relation.__dgcv_zero_obstr__[0] if not _scalar_is_zero(e)]
+    sol, _ = _constant_coefficient_solution(exprs, unknowns, coordinates, False, name)
+    dependent = set()
+    for v in unknowns:
+        dependent |= get_free_symbols(sol.get(v, v))
+    return [y for v, y in zip(unknowns, fields) if v not in dependent]
+
+
+def _constant_coefficient_solution(
+    exprs, unknowns, coordinates, surface_singularities, name
+):
+    present = set()
+    for e in exprs:
+        present |= get_free_symbols(e)
+    coordinates = coordinates & present
+    if coordinates:
+        try:
+            coeffs = extract_polynomial_coeffs(exprs, sorted(coordinates, key=str))
+        except PolyBackendError:
+            coeffs = None
+        if coeffs is not None and not any(
+            coordinates & get_free_symbols(c) for c in coeffs
+        ):
+            exprs, coordinates = coeffs, set()
+    sol, divisors = _kernel_solve(exprs, unknowns, surface_singularities, name)
+    if not coordinates:
+        return sol, divisors
+    unknown_set = set(unknowns)
+    for _ in unknowns:
+        free, eqns = set(), []
+        for v in unknowns:
+            value = sol.get(v, v)
+            syms = get_free_symbols(value)
+            free |= syms & unknown_set
+            for g in syms & coordinates:
+                d = diff(value, g)
+                if not _scalar_is_zero(d):
+                    eqns.append(d)
+        if not eqns:
+            break
+        step, step_divisors = _kernel_solve(
+            eqns, [v for v in unknowns if v in free], surface_singularities, name
+        )
+        divisors += step_divisors
+        sol = {v: subs(sol.get(v, v), step) for v in unknowns}
+    return sol, divisors
+
+
+def _kernel_solve(eqns, variables, surface_singularities, name):
+    if not eqns:
+        return {v: v for v in variables}, []
+    if surface_singularities:
+        sols, divisors = solve_dgcv(
+            eqns,
+            variables,
+            method="linear",
+            surface_singularities=True,
+            simplify_result=False,
+        )
+    else:
+        sols = solve_dgcv(eqns, variables, method="linear", simplify_result=False)
+        divisors = []
+    if not sols:
+        raise RuntimeError(f"failed to compute the {name}.")
+    return sols[0], list(divisors)
+
+
+def _kernel_coefficients(sol, variables):
+    vset = set(variables)
+    values = [sol.get(v, v) for v in variables]
+    found = set()
+    for value in values:
+        found |= vset & get_free_symbols(value)
+    free = [v for v in variables if v in found]
+    zeroing = {v: 0 for v in free}
+    return [[subs(value, {**zeroing, v: 1}) for value in values] for v in free]
+
+
+def _parameter_loci(divisors, parameters, coordinates=frozenset()):
+    loci = [d for d in divisors if get_free_symbols(d)]
+    if loci and get_dgcv_settings_registry().get(
+        "simplify_singularity_ideals_by_default", True
+    ):
+        loci = expr_union_primitives(
+            loci,
+            order_coordinates(parameters) if parameters else None,
+            process_rationals=True,
+            fail_quietly=True,
+        )
+    kept = []
+    for d in loci:
+        syms = get_free_symbols(d)
+        if syms & coordinates or (parameters and not syms <= parameters):
+            continue
+        kept.append(d)
+    return kept

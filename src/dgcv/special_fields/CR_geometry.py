@@ -45,6 +45,8 @@ limitations under the License.
 from __future__ import annotations
 
 from fractions import Fraction
+from itertools import combinations_with_replacement
+from math import comb, factorial, prod
 from typing import Any, Iterable, List, Literal, Sequence, Tuple
 
 from .._aux._backends import simplify_dgcv
@@ -59,8 +61,10 @@ from .._aux._backends._symbolic_router import (
     cancel,
     conjugate,
     expand,
+    function_occurrences,
     get_free_symbols,
     im,
+    is_zero_knowing_zero_is_expected,
     re,
     subs,
 )
@@ -93,6 +97,7 @@ from ..core.dgcv_core import (
     holVF_coeffs,
     polynomial_dgcv,
     realPartOfVF,
+    sum_dgcv,
     wedge,
 )
 from ..core.polynomials.polynomials import (
@@ -146,6 +151,24 @@ def _complex_fraction(value):
     return a, b
 
 
+def _values_at_sample(exprs, point):
+    values = {}
+    for _ in range(4):
+        rules = dict(point)
+        found = False
+        for expr in exprs:
+            for occurrence, label, args, derivs, _ in function_occurrences(expr):
+                key = (label, tuple(derivs), tuple(str(subs(arg, point)) for arg in args))
+                if key not in values:
+                    values[key] = rational_sample()
+                rules[occurrence] = values[key]
+                found = True
+        exprs = [subs(expr, rules) for expr in exprs]
+        if not found:
+            break
+    return exprs
+
+
 def _expansion_determinant(rows):
     size = len(rows)
     if size > 12:
@@ -197,24 +220,24 @@ class CR_structure(dgcv_class):
                     "The provided `weights` list is not the same length as the provided holomorphic coordinates list, and was ignored."
                 )
             else:
-                self._weight_map = {
-                    v: w for v, w in zip(holomorphic_coordinates, weights)
-                }
+                self._weight_map = dict()
         formatted_coordinates = []
         parameters = set() if parameters is None else set(parameters)
         seen_coordinates = set()
         omitted = set()
-        for var in holomorphic_coordinates:
+        for idx, var in enumerate(holomorphic_coordinates):
             holoVar = (
                 vmf_lookup(var, relatives=True)
                 .get("relatives", dict())
                 .get("holo", None)
             )
             if holoVar is None:
-                omitted.add(holoVar)
+                omitted.add(var)
             elif holoVar not in seen_coordinates:
                 formatted_coordinates.append(holoVar)
                 seen_coordinates.add(holoVar)
+                if self._weight_map is not None:
+                    self._weight_map[holoVar] = weights[idx]
         if len(omitted) > 0:
             dgcv_warning(
                 "Some of the elements provided in `holomorphic_coordinates` are not part of a complex coordinate system registered in the dgcv VMF. They have been omitted from the CR structure's coordinate system, and regarded as structure parameters instead."
@@ -816,7 +839,7 @@ class CR_structure(dgcv_class):
             return eqns
         phis = annihilator(
             list(level),
-            self.holomorphic_coordinates,
+            self._coframe_coordinate_order(level),
             polynomial_bases=True,
             coherent_coordinates_checked=True,
         )
@@ -827,6 +850,17 @@ class CR_structure(dgcv_class):
             for vf in antihol
             for phi in phis
         ]
+
+    def _coframe_coordinate_order(self, level):
+        coords = list(self.holomorphic_coordinates)
+        cost = engine_capability("divisor_cost")
+        if cost is None:
+            return coords
+        rows = [self._holomorphic_components(elem, "df") for elem in level]
+        if not rows or any(row is None for row in rows):
+            return coords
+        weights = [sum(cost(row[c]) for row in rows) for c in range(len(coords))]
+        return [coords[c] for c in sorted(range(len(coords)), key=weights.__getitem__)]
 
     def _Freeman_descent(self, levels, local_vars, track_singularities):
         divisors = []
@@ -846,11 +880,12 @@ class CR_structure(dgcv_class):
             eqns = self._Freeman_level_equations(
                 general_elem, level, first, frame_factors
             )
+            certificate = not track_singularities or (
+                first and self.CR_codimension == 1
+            )
             first = False
-            if not track_singularities and self._Freeman_kernel_is_trivial(
-                eqns, v_trunc
-            ):
-                return [[]] + levels, None
+            if certificate and self._Freeman_kernel_is_trivial(eqns, v_trunc):
+                return [[]] + levels, ([[]] if track_singularities else None)
             if track_singularities:
                 solution, divs = solve_dgcv(
                     eqns,
@@ -914,14 +949,13 @@ class CR_structure(dgcv_class):
         for _ in range(8):
             point = {s: rational_sample() for s in symbols}
             try:
-                A = [
-                    [_complex_fraction(subs(e, point)) for e in row]
-                    for row in level_rows
-                ]
-                B = [
-                    [[_complex_fraction(subs(e, point)) for e in row] for row in rows]
-                    for rows in bracket_rows
-                ]
+                flat = [e for row in level_rows for e in row]
+                flat += [e for rows in bracket_rows for row in rows for e in row]
+                flat = iter(
+                    [_complex_fraction(e) for e in _values_at_sample(flat, point)]
+                )
+                A = [[next(flat) for _ in row] for row in level_rows]
+                B = [[[next(flat) for _ in row] for row in rows] for rows in bracket_rows]
             except ZeroDivisionError:
                 continue
             except ValueError as err:
@@ -957,7 +991,7 @@ class CR_structure(dgcv_class):
         for _ in range(8):
             point = {s: rational_sample() for s in symbols}
             try:
-                evaluated = [subs(eqn, point) for eqn in eqns]
+                evaluated = _values_at_sample(eqns, point)
             except ZeroDivisionError:
                 continue
             except ValueError as err:
@@ -1231,7 +1265,7 @@ class CR_structure(dgcv_class):
                 coordinate_weights = [
                     self._weight_map[var]
                     for var in self.holomorphic_coordinates
-                    if var in self.holomorphic_coordinates
+                    if self._weight_map.get(var) is not None
                 ]
             if len(coordinate_weights) != len(self.holomorphic_coordinates):
                 raise RuntimeError(
@@ -1310,6 +1344,48 @@ class CR_structure(dgcv_class):
             else:
                 symmetries[weight] = self._symmetries[weight]
         return symmetries
+
+    def symmetry_jet_search(
+        self,
+        max_degree: int,
+        hints=None,
+        base_point: dict = None,
+        truncation_order: int = None,
+        max_truncation_order: int = None,
+        verify: bool = True,
+        report_progress: bool = False,
+        simplify: bool = False,
+    ):
+        graph_eqns = self._admissible_graph_equations()
+        if graph_eqns is None:
+            raise RuntimeError(
+                "`symmetry_jet_search` needs the defining equations in graph form: each equation solved for one real coordinate, given as a dictionary {coordinate: function}. The given equations could not be rewritten that way."
+            )
+        if (
+            isinstance(max_degree, bool)
+            or not isinstance(max_degree, int)
+            or max_degree < 0
+        ):
+            raise ValueError("`max_degree` must be a nonnegative integer.")
+        if hints is None:
+            hints = []
+        elif isinstance(hints, (list, tuple)):
+            hints = list(hints)
+        else:
+            hints = [hints]
+        return _jet_symmetry_search(
+            graph_eqns,
+            self.holomorphic_coordinates,
+            self.parameters,
+            max_degree,
+            hints,
+            base_point,
+            truncation_order,
+            max_truncation_order,
+            verify,
+            report_progress,
+            simplify,
+        )
 
 
 class abstract_CR_structure(dgcv_class):
@@ -1780,6 +1856,738 @@ def findWeightedCRSymmetries(
     if returnAllformats:
         return holVF_coeffs(vf_param, holomorphic_coordinates), VF_basis
     return VF_basis
+
+
+def _jet_exponents(dim, max_deg, active=None):
+    idx = list(range(dim)) if active is None else list(active)
+    out = []
+    for deg in range(max_deg + 1):
+        for combo in combinations_with_replacement(idx, deg):
+            e = [0] * dim
+            for i in combo:
+                e[i] += 1
+            out.append(tuple(e))
+    return out
+
+
+def _jet_lowered(e, i):
+    return e[:i] + (e[i] - 1,) + e[i + 1 :]
+
+
+def _jet_expand(c):
+    if isinstance(c, (int, Fraction)):
+        return c
+    return expand(c)
+
+
+def _jet_collect(acc):
+    out = {}
+    for key, terms in acc.items():
+        c = _jet_expand(terms[0] if len(terms) == 1 else sum_dgcv(terms))
+        if not _scalar_is_zero(c):
+            out[key] = c
+    return out
+
+
+def _jet_mul_into(acc, a, b, order, sign=1):
+    for ea, ca in a.items():
+        room = order - sum(ea)
+        if room < 0:
+            continue
+        for eb, cb in b.items():
+            if sum(eb) > room:
+                continue
+            key = tuple(x + y for x, y in zip(ea, eb))
+            term = ca * cb
+            acc.setdefault(key, []).append(term if sign > 0 else -term)
+
+
+def _jet_cmul(p, q, order):
+    acc_re, acc_im = {}, {}
+    _jet_mul_into(acc_re, p[0], q[0], order)
+    _jet_mul_into(acc_re, p[1], q[1], order, -1)
+    _jet_mul_into(acc_im, p[0], q[1], order)
+    _jet_mul_into(acc_im, p[1], q[0], order)
+    return _jet_collect(acc_re), _jet_collect(acc_im)
+
+
+def _jet_finite(val):
+    kind = engine_kind()
+    if kind == "sympy":
+        sp = engine_module()
+        has = getattr(val, "has", None)
+        return not (callable(has) and has(sp.nan, sp.zoo, sp.oo, sp.S.NegativeInfinity))
+    if kind == "sage":
+        text = str(val)
+        return "Infinity" not in text and "NaN" not in text
+    return True
+
+
+def _jet_value(expr, point, coord_syms):
+    try:
+        val = subs(expr, point)
+    except Exception:
+        return None
+    if set(get_free_symbols(val)) & coord_syms:
+        return None
+    return val if _jet_finite(val) else None
+
+
+def _jet_regular_at(exprs, point, coord_syms):
+    divisors = []
+    for e in exprs:
+        if not set(get_free_symbols(e)) & coord_syms:
+            continue
+        if _jet_value(e, point, coord_syms) is None:
+            return False
+        divisors.append(as_numer_denom(e)[1])
+    try:
+        factors = singular_factors(divisors)
+    except Exception:
+        return False
+    for f in factors:
+        val = _jet_value(f, point, coord_syms)
+        if val is None or _scalar_is_zero(_jet_expand(val)):
+            return False
+    return True
+
+
+class _JetUnsupported(Exception):
+    pass
+
+
+def _jet_power(base, k, order):
+    out = None
+    for _ in range(k):
+        if out is None:
+            out = base
+        else:
+            acc = {}
+            _jet_mul_into(acc, out, base, order)
+            out = _jet_collect(acc)
+    return out
+
+
+def _jet_sympy_tree_series(expr, variables, point, order, coord_syms):
+    sp = engine_module()
+    var_index = {v: i for i, v in enumerate(variables)}
+    var_set = set(var_index)
+    d = len(variables)
+    zero = (0,) * d
+    s = sp.Dummy("s")
+    memo = {}
+
+    def finite(val):
+        if val.has(sp.nan, sp.zoo, sp.oo, sp.S.NegativeInfinity):
+            raise _JetUnsupported
+        if val.free_symbols & coord_syms:
+            raise _JetUnsupported
+        return val
+
+    def mul(a, b):
+        acc = {}
+        _jet_mul_into(acc, a, b, order)
+        return _jet_collect(acc)
+
+    def compose(f, inner):
+        g0 = inner.get(zero, sp.S.Zero)
+        delta = {e: c for e, c in inner.items() if e != zero}
+        df = f
+        acc = {}
+        power = {zero: sp.S.One}
+        for k in range(order + 1):
+            val = finite(df.subs(s, g0))
+            c = _jet_expand(val / factorial(k))
+            if not _scalar_is_zero(c):
+                for e, v in power.items():
+                    acc.setdefault(e, []).append(c * v)
+            if k < order:
+                df = df.diff(s)
+                power = mul(power, delta)
+                if not power:
+                    break
+        return _jet_collect(acc)
+
+    def walk(e):
+        got = memo.get(e)
+        if got is not None:
+            return got
+        if e in var_index:
+            unit = [0] * d
+            unit[var_index[e]] = 1
+            out = {tuple(unit): sp.S.One}
+            if not _scalar_is_zero(point[e]):
+                out[zero] = sp.sympify(point[e])
+        elif not (e.free_symbols & var_set):
+            out = {} if _scalar_is_zero(e) else {zero: e}
+        elif e.is_Add:
+            acc = {}
+            for arg in e.args:
+                for key, c in walk(arg).items():
+                    acc.setdefault(key, []).append(c)
+            out = _jet_collect(acc)
+        elif e.is_Mul:
+            out = walk(e.args[0])
+            for arg in e.args[1:]:
+                out = mul(out, walk(arg))
+        elif e.is_Pow:
+            if e.exp.free_symbols & var_set:
+                out = walk(sp.exp(e.exp * sp.log(e.base)))
+            elif e.exp.is_Integer and e.exp > 0:
+                out = _jet_power(walk(e.base), int(e.exp), order)
+            else:
+                out = compose(s**e.exp, walk(e.base))
+        elif isinstance(e, sp.Function) and len(e.args) == 1:
+            out = compose(e.func(s), walk(e.args[0]))
+        else:
+            raise _JetUnsupported
+        memo[e] = out
+        return out
+
+    return walk(sp.sympify(expr))
+
+
+class _JetTaylor:
+    def __init__(self, expr, variables, point, coord_syms):
+        self.expr = expr
+        self.variables = list(variables)
+        fs = set(get_free_symbols(expr))
+        self.active = [i for i, v in enumerate(self.variables) if v in fs]
+        self.point = point
+        self.coord_syms = coord_syms
+        self.derivs = {tuple(0 for _ in self.variables): expr}
+        self.coeffs = {}
+        self.order = -1
+        self.tree = engine_kind() == "sympy"
+
+    def series(self, order):
+        if order > self.order and self.tree:
+            try:
+                self.coeffs = _jet_sympy_tree_series(
+                    self.expr, self.variables, self.point, order, self.coord_syms
+                )
+                self.order = order
+            except _JetUnsupported:
+                self.tree = False
+                self.coeffs = {}
+                self.order = -1
+        if order > self.order:
+            for beta in _jet_exponents(len(self.variables), order, self.active):
+                if sum(beta) <= self.order:
+                    continue
+                d = self.derivs.get(beta)
+                if d is None:
+                    i = next(k for k, b in enumerate(beta) if b)
+                    d = diff(self.derivs[_jet_lowered(beta, i)], self.variables[i])
+                    self.derivs[beta] = d
+                val = _jet_value(d, self.point, self.coord_syms)
+                if val is None:
+                    raise ValueError(
+                        "`symmetry_jet_search`: a derivative of the defining equations or hints could not be evaluated at the base point, so the expansion is not defined there. Pass a different `base_point`."
+                    )
+                fact = prod(factorial(b) for b in beta)
+                c = _jet_expand(val if fact == 1 else val * rational(1, fact))
+                if not _scalar_is_zero(c):
+                    self.coeffs[beta] = c
+            self.order = order
+        return {e: c for e, c in self.coeffs.items() if sum(e) <= order}
+
+
+def _jet_base_point_candidates(free, real_set):
+    zero = {c: 0 for c in free}
+    yield zero
+    ordered = [c for c in free if c in real_set]
+    ordered += [c for c in free if c not in real_set]
+    for c in ordered:
+        pt = dict(zero)
+        pt[c] = 1
+        yield pt
+    yield {c: (1 if c in real_set else 0) for c in free}
+    yield {c: 1 for c in free}
+    samples = [
+        rational(1, 2),
+        rational(-1, 3),
+        rational(2, 5),
+        rational(-3, 7),
+        rational(5, 11),
+        rational(-4, 13),
+    ]
+    for shift in range(len(samples)):
+        yield {c: samples[(i + shift) % len(samples)] for i, c in enumerate(free)}
+
+
+def _jet_symmetry_search(
+    graph_eqns,
+    holomorphic_coordinates,
+    parameters,
+    max_degree,
+    hints,
+    base_point,
+    truncation_order,
+    max_truncation_order,
+    verify,
+    report_progress,
+    simplify,
+):
+    coords = tuple(holomorphic_coordinates)
+    n = len(coords)
+    coord_pos = {z: j for j, z in enumerate(coords)}
+    real_parts, imag_parts = [], []
+    for hv in coords:
+        rel = vmf_lookup(hv, relatives=True).get("relatives") or {}
+        r, s = rel.get("real"), rel.get("imag")
+        if r is None or s is None:
+            raise RuntimeError(
+                f"`symmetry_jet_search`: the coordinate {hv} has no registered real and imaginary parts."
+            )
+        real_parts.append(r)
+        imag_parts.append(s)
+
+    graph_vars = [allToReal(k) for k in graph_eqns]
+    graph_funs = [allToReal(f) for f in graph_eqns.values()]
+    graph_index = {g: k for k, g in enumerate(graph_vars)}
+    for _ in range(len(graph_vars) + 1):
+        if not any(set(get_free_symbols(f)) & set(graph_index) for f in graph_funs):
+            break
+        rules = dict(zip(graph_vars, graph_funs))
+        graph_funs = [subs(f, rules) for f in graph_funs]
+    else:
+        raise RuntimeError(
+            "`symmetry_jet_search`: the graph equations could not be solved for the graph coordinates."
+        )
+    codim = len(graph_vars)
+    graph_rules = dict(zip(graph_vars, graph_funs))
+
+    free = [
+        c for pair in zip(real_parts, imag_parts) for c in pair if c not in graph_index
+    ]
+    d = len(free)
+    free_index = {c: i for i, c in enumerate(free)}
+    coord_syms = set(real_parts) | set(imag_parts) | set(coords)
+    params = set(parameters) if parameters else set()
+
+    for h in hints:
+        stray = set(get_free_symbols(h)) - set(coords) - params
+        if stray:
+            raise ValueError(
+                f"`symmetry_jet_search`: hints must be holomorphic functions of the holomorphic coordinates {coords} and structure parameters, but a hint involves {stray}."
+            )
+    hint_params = set()
+    for h in hints:
+        hint_params |= set(get_free_symbols(h)) & params
+    proxies = {
+        p: symbol(f"_jetreal_{p}", assumptions={"real": True}) for p in hint_params
+    }
+    unproxy = {v: k for k, v in proxies.items()}
+
+    def split(c):
+        if proxies:
+            c = subs(c, proxies)
+        r, i = _jet_expand(re(c)), _jet_expand(im(c))
+        if proxies:
+            r, i = _jet_expand(subs(r, unproxy)), _jet_expand(subs(i, unproxy))
+        return r, i
+
+    imu = imag_unit()
+    half = rational(1, 2)
+
+    def holomorphic_center(point):
+        vals = dict(point)
+        for g, F in zip(graph_vars, graph_funs):
+            vals[g] = _jet_expand(subs(F, point))
+        return {
+            z: _jet_expand(vals[r] + imu * vals[s])
+            for z, r, s in zip(coords, real_parts, imag_parts)
+        }
+
+    F_first = [
+        diff(F, c) for F in graph_funs for c in free if c in set(get_free_symbols(F))
+    ]
+    H_first = [
+        diff(h, z) for h in hints for z in coords if z in set(get_free_symbols(h))
+    ]
+
+    def regular(point):
+        if not _jet_regular_at(list(graph_funs) + F_first, point, coord_syms):
+            return None
+        z0 = holomorphic_center(point)
+        if hints and not _jet_regular_at(list(hints) + H_first, z0, coord_syms):
+            return None
+        return z0
+
+    if base_point is not None:
+        point = {c: 0 for c in free}
+        for key, val in dict(base_point).items():
+            if isinstance(val, Fraction):
+                val = rational(val.numerator, val.denominator)
+            if key in free_index:
+                point[key] = val
+            elif key in coord_pos:
+                j = coord_pos[key]
+                for part, v in zip((real_parts[j], imag_parts[j]), split(val)):
+                    if part in free_index:
+                        point[part] = v
+            elif key in graph_index:
+                continue
+            else:
+                raise ValueError(
+                    f"`symmetry_jet_search`: the `base_point` key {key} is not a coordinate of this CR structure."
+                )
+        z0 = regular(point)
+        if z0 is None:
+            raise ValueError(
+                "`symmetry_jet_search`: the defining equations or hints are not analytic at the given `base_point`."
+            )
+    else:
+        point, z0 = None, None
+        for candidate in _jet_base_point_candidates(free, set(real_parts)):
+            z0 = regular(candidate)
+            if z0 is not None:
+                point = candidate
+                break
+        if point is None:
+            raise ValueError(
+                "`symmetry_jet_search` could not find a point where the defining equations and hints are analytic. Pass one with `base_point`."
+            )
+    if report_progress:
+        shown = {**point, **{g: subs(F, point) for g, F in graph_rules.items()}}
+        print(
+            "Expanding at the base point "
+            + ", ".join(f"{c} = {v}" for c, v in shown.items())
+        )
+
+    F_taylor = [_JetTaylor(F, free, point, coord_syms) for F in graph_funs]
+    H_taylor = [_JetTaylor(h, coords, z0, coord_syms) for h in hints]
+    method = "linear_parametric" if params else "linear"
+
+    alphas = _jet_exponents(n, max_degree)
+    basis = [(None, a) for a in alphas] + [
+        (hi, a) for hi in range(len(hints)) for a in alphas
+    ]
+    phi_cache = {}
+
+    def phi_expr(entry):
+        got = phi_cache.get(entry)
+        if got is None:
+            hi, alpha = entry
+            got = 1
+            for z, a in zip(coords, alpha):
+                if a:
+                    got = got * z**a
+            if hi is not None:
+                got = hints[hi] * got
+            phi_cache[entry] = got
+        return got
+
+    def null_vectors(sols, unknowns):
+        if not sols:
+            return []
+        sol = sols[0]
+        values = [sol.get(u, u) for u in unknowns]
+        position = {u: i for i, u in enumerate(unknowns)}
+        deps = [set(get_free_symbols(v)) & set(position) for v in values]
+        free_u = sorted(set().union(*deps), key=position.get)
+        return [
+            (
+                position[f],
+                [
+                    _jet_expand(diff(v, f)) if f in dep else 0
+                    for v, dep in zip(values, deps)
+                ],
+            )
+            for f in free_u
+        ]
+
+    def holomorphic_taylor(entry, order):
+        hi, alpha = entry
+        mono = {}
+        for gamma in _jet_exponents(n, min(order, sum(alpha))):
+            if any(g > a for g, a in zip(gamma, alpha)):
+                continue
+            c = 1
+            for z, a, g in zip(coords, alpha, gamma):
+                c = c * comb(a, g)
+                if a > g:
+                    c = c * z0[z] ** (a - g)
+            c = _jet_expand(c)
+            if not _scalar_is_zero(c):
+                mono[gamma] = c
+        if hi is None:
+            return mono
+        acc = {}
+        _jet_mul_into(acc, H_taylor[hi].series(order), mono, order)
+        return _jet_collect(acc)
+
+    if hints:
+        keep = list(range(len(basis)))
+        lam = _disposable_symbols("_jetL_", len(basis))
+        order = max_degree + 2
+        while True:
+            rows = {}
+            for idx in keep:
+                for g, c in holomorphic_taylor(basis[idx], order).items():
+                    rows.setdefault(g, []).append(c * lam[idx])
+            eqns = [sum_dgcv(t) for _, t in sorted(rows.items())]
+            unknowns = [lam[i] for i in keep]
+            sols = solve_dgcv(eqns, unknowns, method=method, simplify_result=False)
+            dropped, uncertified = set(), 0
+            for pos, vec in null_vectors(sols, unknowns):
+                relation = sum_dgcv(
+                    [
+                        c * phi_expr(basis[i])
+                        for c, i in zip(vec, keep)
+                        if not _scalar_is_zero(c)
+                    ]
+                )
+                if is_zero_knowing_zero_is_expected(relation):
+                    dropped.add(keep[pos])
+                else:
+                    uncertified += 1
+            keep = [i for i in keep if i not in dropped]
+            if uncertified == 0 or order >= max_degree + 8:
+                break
+            order += 2
+        if uncertified:
+            dgcv_warning(
+                f"`symmetry_jet_search`: {uncertified} apparent linear relations among the hinted basis functions could not be confirmed, so the returned basis may contain redundant vector fields."
+            )
+        basis = [basis[i] for i in keep]
+
+    size = len(basis)
+    A = _disposable_symbols("_jetA_", n * size)
+    B = _disposable_symbols("_jetB_", n * size)
+    unknowns = A + B
+    linear = engine_capability("linear_form")
+    split_memo = {}
+
+    def assemble(K):
+        Fser = [t.series(K + 1) for t in F_taylor]
+        zero = (0,) * d
+
+        def dF(k, i):
+            out = {}
+            for e, c in Fser[k].items():
+                if e[i] and sum(e) <= K + 1:
+                    out[_jet_lowered(e, i)] = _jet_expand(c * e[i])
+            return out
+
+        def coord_series(c):
+            if c in free_index:
+                e = [0] * d
+                e[free_index[c]] = 1
+                s = {tuple(e): 1}
+                if not _scalar_is_zero(point[c]):
+                    s[zero] = point[c]
+                return s
+            return {e: v for e, v in Fser[graph_index[c]].items() if sum(e) <= K}
+
+        zser = [
+            (coord_series(r), coord_series(s)) for r, s in zip(real_parts, imag_parts)
+        ]
+        dzser = [
+            (
+                {e: c for e, c in zr.items() if e != zero},
+                {e: c for e, c in zi.items() if e != zero},
+            )
+            for zr, zi in zser
+        ]
+        rho = []
+        for k in range(codim):
+            row = []
+            for j in range(n):
+                r, s = real_parts[j], imag_parts[j]
+                re_s, im_s = {}, {}
+                if graph_index.get(r) == k:
+                    re_s = {zero: half}
+                elif r in free_index:
+                    re_s = {
+                        e: _jet_expand(-half * c)
+                        for e, c in dF(k, free_index[r]).items()
+                    }
+                if graph_index.get(s) == k:
+                    im_s = {zero: -half}
+                elif s in free_index:
+                    im_s = {
+                        e: _jet_expand(half * c)
+                        for e, c in dF(k, free_index[s]).items()
+                    }
+                row.append((re_s, im_s))
+            rho.append(row)
+
+        def power_table(base):
+            table = {(0,) * n: ({zero: 1}, {})}
+
+            def get(alpha):
+                got = table.get(alpha)
+                if got is None:
+                    j = next(i for i, a in enumerate(alpha) if a)
+                    got = _jet_cmul(get(_jet_lowered(alpha, j)), base[j], K)
+                    table[alpha] = got
+                return got
+
+            return get
+
+        zp = power_table(zser)
+        dzp = power_table(dzser)
+        hser = []
+        for hi, t in enumerate(H_taylor):
+            acc_re, acc_im = {}, {}
+            for gamma, c in t.series(K).items():
+                key = (hi, gamma)
+                if key not in split_memo:
+                    split_memo[key] = split(c)
+                cr, ci = split_memo[key]
+                pr, pi = dzp(gamma)
+                for e, v in pr.items():
+                    if not _scalar_is_zero(cr):
+                        acc_re.setdefault(e, []).append(cr * v)
+                    if not _scalar_is_zero(ci):
+                        acc_im.setdefault(e, []).append(ci * v)
+                for e, v in pi.items():
+                    if not _scalar_is_zero(ci):
+                        acc_re.setdefault(e, []).append(-(ci * v))
+                    if not _scalar_is_zero(cr):
+                        acc_im.setdefault(e, []).append(cr * v)
+            hser.append((_jet_collect(acc_re), _jet_collect(acc_im)))
+
+        rows = {}
+        for m, (hi, alpha) in enumerate(basis):
+            phi = zp(alpha) if hi is None else _jet_cmul(hser[hi], zp(alpha), K)
+            for j in range(n):
+                slot = j * size + m
+                for k in range(codim):
+                    cr, ci = _jet_cmul(phi, rho[k][j], K)
+                    for e, c in cr.items():
+                        rows.setdefault((k, e), []).append((c, A[slot]))
+                    for e, c in ci.items():
+                        rows.setdefault((k, e), []).append((-c, B[slot]))
+        eqns = []
+        for key in sorted(rows):
+            expr = linear(rows[key]) if linear is not None else None
+            if expr is None:
+                expr = sum_dgcv([c * u for c, u in rows[key]])
+            eqns.append(expr)
+        return eqns
+
+    exact_memo = {}
+
+    def exact_columns(j, m):
+        key = (j, m)
+        got = exact_memo.get(key)
+        if got is None:
+            phr = allToReal(phi_expr(basis[m]))
+            if proxies:
+                phr = subs(phr, proxies)
+            pr, pi = re(phr), im(phr)
+            if proxies:
+                pr, pi = subs(pr, unproxy), subs(pi, unproxy)
+            pr, pi = subs(pr, graph_rules), subs(pi, graph_rules)
+            got = []
+            for k, F in enumerate(graph_funs):
+                r, s = real_parts[j], imag_parts[j]
+                rr = half * ((1 if graph_index.get(r) == k else 0) - diff(F, r))
+                ri = -half * ((1 if graph_index.get(s) == k else 0) - diff(F, s))
+                got.append((pr * rr - pi * ri, pr * ri + pi * rr))
+            exact_memo[key] = got
+        return got
+
+    def verified(vec):
+        for k in range(codim):
+            terms = []
+            for j in range(n):
+                for m in range(size):
+                    slot = j * size + m
+                    a, b = vec[slot], vec[n * size + slot]
+                    if _scalar_is_zero(a) and _scalar_is_zero(b):
+                        continue
+                    P, Q = exact_columns(j, m)[k]
+                    if not _scalar_is_zero(a):
+                        terms.append(a * P)
+                    if not _scalar_is_zero(b):
+                        terms.append(-(b * Q))
+            if terms and not is_zero_knowing_zero_is_expected(sum_dgcv(terms)):
+                return False
+        return True
+
+    if truncation_order is None:
+        K = max_degree + 2
+        while codim * comb(K + d, d) < len(unknowns):
+            K += 1
+    else:
+        K = int(truncation_order)
+    K_max = K + 8 if max_truncation_order is None else int(max_truncation_order)
+    K_max = max(K, K_max)
+    previous = None
+    failures = 0
+    while True:
+        eqns = assemble(K)
+        sols = solve_dgcv(eqns, unknowns, method=method, simplify_result=False)
+        vectors = [vec for _, vec in null_vectors(sols, unknowns)]
+        last = K >= K_max
+        settled = not vectors or previous == len(vectors)
+        if report_progress:
+            print(
+                f"Truncation order {K}: {len(eqns)} equations in {len(unknowns)} unknowns, {len(vectors)} candidate symmetries."
+            )
+        done = False
+        if settled or last:
+            if verify and vectors:
+                failures = 0
+                for vec in vectors:
+                    if not verified(vec):
+                        failures += 1
+                        if not last:
+                            break
+                done = failures == 0
+                if report_progress:
+                    print(
+                        "  all candidates verified exactly."
+                        if done
+                        else "  some candidates are not exact symmetries; raising the truncation order."
+                        if not last
+                        else f"  {failures} candidates could not be verified."
+                    )
+            else:
+                done = settled
+        if done or last:
+            break
+        previous = len(vectors)
+        K += 1
+    if not done:
+        dgcv_warning(
+            f"`symmetry_jet_search` stopped at truncation order {K} without "
+            + (
+                f"verifying {failures} of the {len(vectors)} candidate symmetries. They satisfy the tangency equations to order {K} at the base point, but the exact zero test did not confirm them (either they are not symmetries, or simplification could not show it). Raise `max_truncation_order` to keep searching."
+                if verify
+                else "the number of candidate symmetries settling. Raise `max_truncation_order` to keep searching."
+            )
+        )
+
+    Dz_list = get_VF(*coords)
+    out = []
+    for vec in vectors:
+        vf = None
+        for j, Dz in enumerate(Dz_list):
+            terms = []
+            for m in range(size):
+                slot = j * size + m
+                a, b = vec[slot], vec[n * size + slot]
+                a_zero, b_zero = _scalar_is_zero(a), _scalar_is_zero(b)
+                if a_zero and b_zero:
+                    continue
+                c = a if b_zero else imu * b if a_zero else a + imu * b
+                terms.append(c * phi_expr(basis[m]))
+            if not terms:
+                continue
+            coeff = sum_dgcv(terms)
+            if simplify:
+                coeff = simplify_dgcv(coeff)
+            term = coeff * Dz
+            vf = term if vf is None else vf + term
+        if vf is None:
+            vf = type(Dz_list[0])(coeff_dict={tuple(): 0}, data_shape="all")
+        out.append(vf)
+    return out
 
 
 def model2Nondegenerate(

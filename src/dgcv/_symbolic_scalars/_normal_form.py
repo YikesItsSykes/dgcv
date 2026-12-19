@@ -445,6 +445,18 @@ class RF:
         if _poly.p_is_const(self.den):
             return RF(dn, self.den)
         dd = _poly.p_diff(self.den, gid)
+        if not (_poly._RELATED and _poly.has_relation(self.gens())):
+            if not dd:
+                return RF(dn, self.den)
+            g, _ = _poly.p_gcd(self.den, dd)
+            if not _trivial(g):
+                e = _poly.p_div_exact(self.den, g)
+                dg = _poly.p_div_exact(dd, g)
+                if e is not None and dg is not None:
+                    return RF(
+                        _poly.p_sub(_poly.p_mul(dn, e), _poly.p_mul(self.num, dg)),
+                        _poly.p_mul(self.den, e),
+                    )
         return RF(
             _poly.p_sub(_poly.p_mul(dn, self.den), _poly.p_mul(self.num, dd)),
             _poly.p_mul(self.den, self.den),
@@ -807,6 +819,26 @@ def _value_from_rf(rf):
     return zero_form_class._from_nf(rf)
 
 
+def _gaussian_unit(den):
+    re_part, im_part = _poly.p_split_i(den)
+    i_mono = ((_poly.I_GEN, 1),)
+    if not re_part:
+        return {i_mono: -1}, im_part
+    if len(re_part) != len(im_part):
+        return None
+    ratio = None
+    for m, v in re_part.items():
+        w = im_part.get(m)
+        if w is None:
+            return None
+        if ratio is None:
+            ratio = Fraction(w) / Fraction(v)
+        elif w != ratio * v:
+            return None
+    q, p = ratio.denominator, ratio.numerator
+    return {(): q * q, i_mono: -p * q}, _poly.p_scale(re_part, q * q + p * p)
+
+
 def _canon(num, den, reduced=False):
     if not den:
         raise ZeroDivisionError("builtin engine: division by zero")
@@ -830,9 +862,14 @@ def _canon(num, den, reduced=False):
         return num, den, True
 
     if _poly.I_GEN in _poly.p_gens(den):
-        bar = _conj_i(den)
-        num = _poly.p_mul(num, bar)
-        den = _poly.p_mul(den, bar)
+        unit = _gaussian_unit(den)
+        if unit is None:
+            bar = _conj_i(den)
+            num = _poly.p_mul(num, bar)
+            den = _poly.p_mul(den, bar)
+        else:
+            num = _poly.p_mul(num, unit[0])
+            den = unit[1]
         reduced = False
 
     L = _poly.p_denominator_lcm(num)
@@ -890,9 +927,46 @@ def _eval_poly(poly, power, mapped):
     return total
 
 
+def _rational_images(rf, mapping):
+    if _poly._RELATED and _poly.has_relation(rf.gens()):
+        return None
+    values = {}
+    for g, image in mapping.items():
+        if not (isinstance(image, RF) and image.is_constant):
+            return None
+        value = image.constant_value()
+        if isinstance(value, float):
+            return None
+        values[g] = value
+    return values
+
+
+def _eval_rational(poly, values):
+    out = {}
+    powers = {}
+    for m, c in poly.items():
+        rest = []
+        for g, e in m:
+            value = values.get(g)
+            if value is None:
+                rest.append((g, e))
+                continue
+            key = (g, e)
+            factor = powers.get(key)
+            if factor is None:
+                factor = powers[key] = value**e
+            c = c * factor
+        rest = tuple(rest)
+        out[rest] = out.get(rest, 0) + c
+    return {m: c for m, c in out.items() if c}
+
+
 def rf_map_gens(rf, mapping):
     if not mapping:
         return rf
+    values = _rational_images(rf, mapping)
+    if values is not None:
+        return RF(_eval_rational(rf.num, values), _eval_rational(rf.den, values))
     powers = {}
 
     def power(g, e):

@@ -440,6 +440,15 @@ def scalars_equal(a, b):
     return nf_from_base(a).equal(nf_from_base(b))
 
 
+def divisor_cost(x):
+    rf = nf_from_base(x)
+    cost = 0
+    for poly in (rf.num, rf.den):
+        terms = len(poly)
+        cost += terms * terms if _poly.I_GEN in _poly.p_gens(poly) else terms
+    return cost
+
+
 def _argument_value(base):
     if isinstance(base, (zero_form_atom, numbers.Number)):
         return base

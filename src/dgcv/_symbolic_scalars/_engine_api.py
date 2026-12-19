@@ -103,6 +103,7 @@ dgcv_capabilities = {
     "generic_constants": GenericConstants,
     "exact_nonzero": _bindings.exact_nonzero,
     "scalars_equal": _bindings.scalars_equal,
+    "divisor_cost": _bindings.divisor_cost,
     "zero_by_exp": zero_by_exp,
     "needs_zero_by_exp": lambda expr: needs_zero_by_exp(expr),
 }
