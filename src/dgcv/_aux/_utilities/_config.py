@@ -597,6 +597,7 @@ def configure_convenient_labels(
                 "all",
                 "most",
                 "complex variables",
+                "mathematical constants",
                 "symbolic expressions",
                 "elementary functions",
                 "abbreviations",
@@ -644,6 +645,24 @@ def configure_convenient_labels(
         new_functions = {relabeling_map.get(k, k): v for k, v in new_functions.items()}
         working_namespace().update(new_functions)
         configured_by_library["complex variables"] = sorted(
+            new_functions, key=str.lower
+        )
+
+    if include_most or "mathematical constants" in libraries:
+        from .._backends._types_and_constants import (
+            e_constant,
+            imag_unit,
+            pi_constant,
+        )
+
+        new_functions = {
+            "PI": pi_constant(),
+            "E": e_constant(),
+            "I": imag_unit(),
+        }
+        new_functions = {relabeling_map.get(k, k): v for k, v in new_functions.items()}
+        working_namespace().update(new_functions)
+        configured_by_library["mathematical constants"] = sorted(
             new_functions, key=str.lower
         )
 

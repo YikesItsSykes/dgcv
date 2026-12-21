@@ -78,6 +78,7 @@ def invalidate_types_and_constants_cache():
         _sympy_re_head, \
         _sympy_im_head, \
         _e_obj, \
+        _pi_obj, \
         _op_table, \
         _op_engine, \
         _sage_constant_strs
@@ -93,6 +94,7 @@ def invalidate_types_and_constants_cache():
     _I_obj = None
     _half_obj = None
     _e_obj = None
+    _pi_obj = None
     _sympy_conj_head = None
     _sympy_re_head = None
     _sympy_im_head = None
@@ -520,6 +522,7 @@ def check_dgcv_scalar(expr):
 _one_obj = None
 _zero_obj = None
 _e_obj = None
+_pi_obj = None
 _I_obj = None
 _half_obj = None
 
@@ -667,6 +670,27 @@ def e_constant():
 
     _e_obj = E
     return _e_obj
+
+
+def pi_constant():
+    global _pi_obj
+    if _pi_obj is not None:
+        return _pi_obj
+
+    kind = engine_kind()
+
+    if kind == "sage":
+        _pi_obj = _get_sage_module().pi
+        return _pi_obj
+
+    if kind == "sympy":
+        _pi_obj = _get_sympy_module().pi
+        return _pi_obj
+
+    from ...eds._constants import PI
+
+    _pi_obj = PI
+    return _pi_obj
 
 
 def integer(n):
